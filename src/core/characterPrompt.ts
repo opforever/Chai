@@ -1,4 +1,4 @@
-import type { AnswerLength, Character } from './types';
+import type { AnswerLength, Character } from './types.js';
 
 export const ANSWER_LENGTH_WORD_LIMITS: Record<AnswerLength, number> = {
   short: 20,

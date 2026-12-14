@@ -3,13 +3,13 @@ import type {
   ChatCompletionMessage,
   FactCategory,
   MemoryMessage,
-} from '../core/types';
-import { ANSWER_LENGTH_TOKEN_CAPS } from '../core/characterPrompt';
+} from '../core/types.js';
+import { ANSWER_LENGTH_TOKEN_CAPS } from '../core/characterPrompt.js';
 import {
   clampTextToTokens,
   compactSummaryFallback,
   DEFAULT_MEMORY_CONFIG,
-} from '../core/memoryEngine';
+} from '../core/memoryEngine.js';
 
 const DEFAULT_BASE_URL = 'https://tokenharbor.ai/v1';
 const DEFAULT_MODEL = 'deepseek-v4.1-flash:free';

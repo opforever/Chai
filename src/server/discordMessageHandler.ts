@@ -1,15 +1,15 @@
-import { resolveCharacterFromMessage } from '../core/characterPrompt';
+import { resolveCharacterFromMessage } from '../core/characterPrompt.js';
 import {
   getChannelWebhook,
   getWebhookMessageCharacter,
   listCharacters,
-} from './db';
+} from './db.js';
 import {
   sendChannelReplyMessage,
   sendCharacterWebhookMessage,
   triggerChannelTyping,
-} from './discordRest';
-import { chatWithCharacter } from './memoryService';
+} from './discordRest.js';
+import { chatWithCharacter } from './memoryService.js';
 
 export interface DiscordGatewayMessageEvent {
   id: string;

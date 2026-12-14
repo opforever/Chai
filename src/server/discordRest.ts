@@ -2,7 +2,7 @@ import {
   getChannelWebhook,
   recordWebhookMessage,
   upsertChannelWebhook,
-} from './db';
+} from './db.js';
 
 const DISCORD_API_BASE = 'https://discord.com/api/v10';
 

@@ -1,13 +1,13 @@
 import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
 import { waitUntil } from '@vercel/functions';
-import { verifyDiscordSignature } from '../core/discordCrypto';
+import { verifyDiscordSignature } from '../core/discordCrypto.js';
 import {
   formatSpawnGreeting,
   resolveCharacterFromMessage,
-} from '../core/characterPrompt';
-import { DEFAULT_MEMORY_CONFIG } from '../core/memoryEngine';
-import type { AnswerLength, CharacterGender, FactCategory } from '../core/types';
+} from '../core/characterPrompt.js';
+import { DEFAULT_MEMORY_CONFIG } from '../core/memoryEngine.js';
+import type { AnswerLength, CharacterGender, FactCategory } from '../core/types.js';
 import {
   addMemoryFacts,
   checkDatabaseHealth,
@@ -21,33 +21,33 @@ import {
   listCharacters,
   listScopesForCharacter,
   updateCharacter,
-} from './db';
+} from './db.js';
 import {
   issueSessionToken,
   requireWebAdminAuth,
   verifySessionToken,
   verifyWebAdminPassword,
-} from './auth';
+} from './auth.js';
 import {
   handleDiscordInteraction,
   type DiscordInteractionPayload,
-} from './discordInteractions';
+} from './discordInteractions.js';
 import {
   handleDiscordMessageEvent,
   type DiscordGatewayMessageEvent,
-} from './discordMessageHandler';
-import { registerSlashCommands } from './discordRest';
-import { getGatewayStatus } from './gatewayWorker';
+} from './discordMessageHandler.js';
+import { registerSlashCommands } from './discordRest.js';
+import { getGatewayStatus } from './gatewayState.js';
 import {
   chatWithCharacter,
   consolidateScopeMemory,
   getMemorySnapshot,
   runCronMemoryConsolidation,
-} from './memoryService';
+} from './memoryService.js';
 import {
   getTokenHarborConfig,
   testTokenHarborConnection,
-} from './tokenHarbor';
+} from './tokenHarbor.js';
 
 interface RawBodyRequest extends Request {
   rawBody?: Buffer;

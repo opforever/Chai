@@ -12,6 +12,11 @@
       "destination": "/index.html"
     }
   ],
+  "functions": {
+    "api/index.ts": {
+      "includeFiles": "supabase/schema.sql"
+    }
+  },
   "crons": [
     {
       "path": "/api/cron/consolidate",

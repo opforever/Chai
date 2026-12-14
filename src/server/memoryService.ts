@@ -1,11 +1,11 @@
-import { buildCharacterSystemPrompt, enforceWordLimit } from '../core/characterPrompt';
+import { buildCharacterSystemPrompt, enforceWordLimit } from '../core/characterPrompt.js';
 import {
   assemblePromptContext,
   DEFAULT_MEMORY_CONFIG,
   evictExcessFacts,
   trimWorkingWindow,
-} from '../core/memoryEngine';
-import type { MemorySnapshot } from '../core/types';
+} from '../core/memoryEngine.js';
+import type { MemorySnapshot } from '../core/types.js';
 import {
   addMemoryFacts,
   appendMemoryMessage,
@@ -18,12 +18,12 @@ import {
   listMemoryFacts,
   touchFactsAccessed,
   upsertMemoryState,
-} from './db';
+} from './db.js';
 import {
   consolidateMemoryWithLLM,
   extractDurableFactsWithLLM,
   generateCharacterReply,
-} from './tokenHarbor';
+} from './tokenHarbor.js';
 
 export async function getMemorySnapshot(
   characterId: string,

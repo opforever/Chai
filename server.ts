@@ -2,8 +2,8 @@ import 'dotenv/config';
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createApiApp } from './src/server/app';
-import { startDiscordGateway } from './src/server/gatewayWorker';
+import { createApiApp } from './src/server/app.js';
+import { startDiscordGateway } from './src/server/gatewayWorker.js';
 
 async function bootstrap() {
   const app = createApiApp();

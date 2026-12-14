@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { registerSlashCommands } from '../src/server/discordRest';
+import { registerSlashCommands } from '../src/server/discordRest.js';
 
 async function main() {
   const applicationId = process.env.DISCORD_APPLICATION_ID;

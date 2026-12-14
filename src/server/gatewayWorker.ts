@@ -2,22 +2,12 @@ import { Client, GatewayIntentBits, Partials } from 'discord.js';
 import {
   handleDiscordMessageEvent,
   type DiscordGatewayMessageEvent,
-} from './discordMessageHandler';
+} from './discordMessageHandler.js';
+import { getGatewayStatus, setGatewayStatus } from './gatewayState.js';
+
+export { getGatewayStatus };
 
 let activeClient: Client | null = null;
-let gatewayStatus: {
-  connected: boolean;
-  tag: string | null;
-  lastError: string | null;
-} = {
-  connected: false,
-  tag: null,
-  lastError: null,
-};
-
-export function getGatewayStatus() {
-  return { ...gatewayStatus };
-}
 
 /**
  * Starts the Discord Gateway WebSocket client (for local/worker 24/7 MESSAGE_CREATE listening).
@@ -43,16 +33,21 @@ export async function startDiscordGateway(options?: {
   });
 
   client.once('ready', () => {
-    gatewayStatus = {
+    const tag = client.user?.tag ?? 'Connected';
+    setGatewayStatus({
       connected: true,
-      tag: client.user?.tag ?? 'Connected',
+      tag,
       lastError: null,
-    };
-    console.log(`[HarborCord Gateway] Logged in as ${gatewayStatus.tag}`);
+    });
+    console.log(`[HarborCord Gateway] Logged in as ${tag}`);
   });
 
   client.on('error', (err) => {
-    gatewayStatus.lastError = err.message;
+    const current = getGatewayStatus();
+    setGatewayStatus({
+      ...current,
+      lastError: err.message,
+    });
   });
 
   client.on('messageCreate', async (message) => {
@@ -117,11 +112,11 @@ export async function startDiscordGateway(options?: {
     activeClient = client;
     return client;
   } catch (err) {
-    gatewayStatus = {
+    setGatewayStatus({
       connected: false,
       tag: null,
       lastError: (err as Error).message,
-    };
+    });
     return null;
   }
 }

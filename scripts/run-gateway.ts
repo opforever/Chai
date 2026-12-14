@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { startDiscordGateway } from '../src/server/gatewayWorker';
+import { startDiscordGateway } from '../src/server/gatewayWorker.js';
 
 async function main() {
   const botToken = process.env.DISCORD_BOT_TOKEN;

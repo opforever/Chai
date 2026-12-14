@@ -2,9 +2,9 @@ import {
   DISCORD_INTERACTION_TYPE,
   DISCORD_MESSAGE_FLAG_EPHEMERAL,
   DISCORD_RESPONSE_TYPE,
-} from '../core/discordCrypto';
-import { formatSpawnGreeting } from '../core/characterPrompt';
-import type { AnswerLength, CharacterGender } from '../core/types';
+} from '../core/discordCrypto.js';
+import { formatSpawnGreeting } from '../core/characterPrompt.js';
+import type { AnswerLength, CharacterGender } from '../core/types.js';
 import {
   clearCharacterMemory,
   createCharacter,
@@ -12,18 +12,18 @@ import {
   deleteCharacter,
   deleteCharacterDraft,
   findCharacterByName,
+  getCharacter,
   getCharacterDraft,
   listCharacters,
-} from './db';
+} from './db.js';
 import {
   createMentionableCharacterRole,
   deleteOriginalInteractionResponse,
   editOriginalInteractionResponse,
   sendCharacterWebhookMessage,
   triggerChannelTyping,
-} from './discordRest';
-import { getCharacter } from './db';
-import { chatWithCharacter, getMemorySnapshot } from './memoryService';
+} from './discordRest.js';
+import { chatWithCharacter, getMemorySnapshot } from './memoryService.js';
 
 interface DiscordModalNode {
   type?: number;

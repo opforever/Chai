@@ -3,7 +3,7 @@ import type {
   MemoryBudgetBreakdown,
   MemoryFact,
   MemoryMessage,
-} from './types';
+} from './types.js';
 
 export interface WorkingMemoryConfig {
   /** Max active messages retained in Tier 1 hot working window */

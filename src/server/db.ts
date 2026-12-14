@@ -12,8 +12,8 @@ import type {
   MemoryMessage,
   MemoryState,
   WebhookMessageRecord,
-} from '../core/types';
-import { estimateTokens } from '../core/memoryEngine';
+} from '../core/types.js';
+import { estimateTokens } from '../core/memoryEngine.js';
 
 export type StorageMode = 'supabase' | 'local-file' | 'memory';
 
