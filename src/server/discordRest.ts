@@ -93,10 +93,15 @@ export const SLASH_COMMANDS_PAYLOAD = [
   },
 ];
 
+async function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function discordFetch<T>(
   path: string,
   botToken: string,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  attempt = 0
 ): Promise<T> {
   const res = await fetch(`${DISCORD_API_BASE}${path}`, {
     ...init,
@@ -107,6 +112,21 @@ async function discordFetch<T>(
     },
   });
 
+  if (res.status === 429 && attempt < 1) {
+    const retryHeader = Number(res.headers.get('retry-after') || '0');
+    let retrySec = Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader : 1;
+    try {
+      const json = (await res.json()) as { retry_after?: number };
+      if (typeof json.retry_after === 'number' && json.retry_after > 0) {
+        retrySec = json.retry_after;
+      }
+    } catch {
+      // ignore parse failure
+    }
+    await sleep(Math.min(4000, Math.ceil(retrySec * 1000) + 100));
+    return discordFetch<T>(path, botToken, init, attempt + 1);
+  }
+
   if (!res.ok) {
     const body = await res.text();
     throw new Error(`Discord REST ${res.status} (${path}): ${body.slice(0, 220)}`);
@@ -114,6 +134,44 @@ async function discordFetch<T>(
 
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
+}
+
+export async function editOriginalInteractionResponse(params: {
+  applicationId: string;
+  interactionToken: string;
+  content: string;
+  components?: unknown[];
+}): Promise<boolean> {
+  try {
+    const res = await fetch(
+      `${DISCORD_API_BASE}/webhooks/${params.applicationId}/${params.interactionToken}/messages/@original`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: params.content.slice(0, 2000),
+          ...(params.components ? { components: params.components } : {}),
+        }),
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteOriginalInteractionResponse(params: {
+  applicationId: string;
+  interactionToken: string;
+}): Promise<void> {
+  try {
+    await fetch(
+      `${DISCORD_API_BASE}/webhooks/${params.applicationId}/${params.interactionToken}/messages/@original`,
+      { method: 'DELETE' }
+    );
+  } catch {
+    // Non-fatal
+  }
 }
 
 export async function registerSlashCommands(params: {
@@ -166,19 +224,22 @@ export async function ensureChannelWebhook(params: {
   guildId: string | null;
   botToken: string;
   activeCharacterId?: string | null;
+  forceRefresh?: boolean;
 }): Promise<{ webhookId: string; webhookToken: string } | null> {
-  const cached = await getChannelWebhook(params.channelId);
-  if (cached?.webhook_id && cached?.webhook_token) {
-    if (params.activeCharacterId && cached.active_character_id !== params.activeCharacterId) {
-      await upsertChannelWebhook({
-        channel_id: params.channelId,
-        guild_id: params.guildId,
-        webhook_id: cached.webhook_id,
-        webhook_token: cached.webhook_token,
-        active_character_id: params.activeCharacterId,
-      });
+  if (!params.forceRefresh) {
+    const cached = await getChannelWebhook(params.channelId);
+    if (cached?.webhook_id && cached?.webhook_token) {
+      if (params.activeCharacterId && cached.active_character_id !== params.activeCharacterId) {
+        await upsertChannelWebhook({
+          channel_id: params.channelId,
+          guild_id: params.guildId,
+          webhook_id: cached.webhook_id,
+          webhook_token: cached.webhook_token,
+          active_character_id: params.activeCharacterId,
+        });
+      }
+      return { webhookId: cached.webhook_id, webhookToken: cached.webhook_token };
     }
-    return { webhookId: cached.webhook_id, webhookToken: cached.webhook_token };
   }
 
   try {
@@ -233,14 +294,6 @@ export async function sendCharacterWebhookMessage(params: {
   components?: unknown[];
   botToken: string;
 }): Promise<{ messageId: string } | null> {
-  const hook = await ensureChannelWebhook({
-    channelId: params.channelId,
-    guildId: params.guildId,
-    botToken: params.botToken,
-    activeCharacterId: params.characterId,
-  });
-  if (!hook) return null;
-
   const payload: Record<string, unknown> = {
     username: params.username.slice(0, 80),
     content: params.content.slice(0, 2000),
@@ -253,7 +306,11 @@ export async function sendCharacterWebhookMessage(params: {
     payload.components = params.components;
   }
 
-  const send = async (webhookId: string, webhookToken: string) => {
+  const postWebhook = async (
+    webhookId: string,
+    webhookToken: string,
+    attempt = 0
+  ): Promise<{ id: string }> => {
     const res = await fetch(
       `${DISCORD_API_BASE}/webhooks/${webhookId}/${webhookToken}?wait=true`,
       {
@@ -262,18 +319,52 @@ export async function sendCharacterWebhookMessage(params: {
         body: JSON.stringify(payload),
       }
     );
+    if (res.status === 429 && attempt < 1) {
+      const retryHeader = Number(res.headers.get('retry-after') || '1');
+      await sleep(Math.min(4000, Math.ceil(retryHeader * 1000) + 100));
+      return postWebhook(webhookId, webhookToken, attempt + 1);
+    }
     if (!res.ok) {
-      throw new Error(`Webhook send failed (${res.status})`);
+      const err = new Error(`Webhook send failed (${res.status})`) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
     }
     return (await res.json()) as { id: string };
   };
 
+  const hook = await ensureChannelWebhook({
+    channelId: params.channelId,
+    guildId: params.guildId,
+    botToken: params.botToken,
+    activeCharacterId: params.characterId,
+  });
+  if (!hook) return null;
+
   try {
-    const msg = await send(hook.webhookId, hook.webhookToken);
+    const msg = await postWebhook(hook.webhookId, hook.webhookToken);
     await recordWebhookMessage(msg.id, params.channelId, params.characterId);
     return { messageId: msg.id };
-  } catch {
-    // Retry once by creating a fresh webhook if the cached one was deleted in Discord
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (status === 404 || status === 401) {
+      // Cached webhook was deleted or rotated in Discord — refresh once and retry
+      const refreshed = await ensureChannelWebhook({
+        channelId: params.channelId,
+        guildId: params.guildId,
+        botToken: params.botToken,
+        activeCharacterId: params.characterId,
+        forceRefresh: true,
+      });
+      if (refreshed) {
+        try {
+          const msg = await postWebhook(refreshed.webhookId, refreshed.webhookToken);
+          await recordWebhookMessage(msg.id, params.channelId, params.characterId);
+          return { messageId: msg.id };
+        } catch {
+          return null;
+        }
+      }
+    }
     return null;
   }
 }

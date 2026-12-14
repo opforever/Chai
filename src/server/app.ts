@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
+import { waitUntil } from '@vercel/functions';
 import { verifyDiscordSignature } from '../core/discordCrypto';
 import {
   formatSpawnGreeting,
@@ -578,7 +579,9 @@ export function createApiApp() {
 
     try {
       const payload = req.body as DiscordInteractionPayload;
-      const responsePayload = await handleDiscordInteraction(payload);
+      const responsePayload = await handleDiscordInteraction(payload, {
+        scheduleBackground: (task) => waitUntil(task),
+      });
       res.json(responsePayload);
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });

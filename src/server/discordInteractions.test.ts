@@ -123,6 +123,54 @@ test('Discord 2-page character creation flow persists draft, opens page 2, and s
   assert.equal(found.answer_length, 'short');
   assert.equal(found.nsfw_enabled, false);
 
+  // 5. Verify spawn greeting includes pure-Vercel Reply button + Continue setup link
+  const spawnComponents = (finalResp.data as {
+    components: Array<{ components: Array<{ label: string; custom_id?: string }> }>;
+  }).components[0].components;
+  assert.equal(spawnComponents[0].label, 'Reply');
+  assert.equal(spawnComponents[0].custom_id, `char_reply:${found.id}`);
+  assert.equal(spawnComponents[1].label, 'Continue setup');
+
+  // 6. Click Reply button -> Opens Talk-to modal
+  const replyBtnResp = await handleDiscordInteraction({
+    id: 'int-5',
+    type: DISCORD_INTERACTION_TYPE.MESSAGE_COMPONENT,
+    token: 'tok-5',
+    guild_id: 'guild-test',
+    channel_id: 'chan-test',
+    member: { user: { id: 'user-99', username: 'husSON' } },
+    data: { custom_id: `char_reply:${found.id}` },
+  });
+  assert.equal(replyBtnResp.type, DISCORD_RESPONSE_TYPE.MODAL);
+  assert.equal(
+    (replyBtnResp.data as { custom_id: string }).custom_id,
+    `char_reply_submit:${found.id}`
+  );
+
+  // 7. Submit Reply modal with scheduleBackground -> returns immediate Type 5 Deferred ACK
+  const pending: Promise<void>[] = [];
+  const deferredAck = await handleDiscordInteraction(
+    {
+      id: 'int-6',
+      application_id: 'app-test',
+      type: DISCORD_INTERACTION_TYPE.MODAL_SUBMIT,
+      token: 'tok-6',
+      guild_id: 'guild-test',
+      channel_id: 'chan-test',
+      member: { user: { id: 'user-99', username: 'husSON' } },
+      data: {
+        custom_id: `char_reply_submit:${found.id}`,
+        components: [
+          { type: 18, component: { type: 4, custom_id: 'reply_message', value: 'Hello!' } },
+        ],
+      },
+    },
+    { scheduleBackground: (task) => pending.push(task) }
+  );
+  assert.equal(deferredAck.type, DISCORD_RESPONSE_TYPE.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE);
+  assert.equal(pending.length, 1);
+  await Promise.allSettled(pending);
+
   // Clean up test character
-  if (found) await deleteCharacter(found.id);
+  await deleteCharacter(found.id);
 });

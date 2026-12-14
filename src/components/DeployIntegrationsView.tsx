@@ -181,7 +181,7 @@ export function DeployIntegrationsView() {
           <div className="flex items-center gap-2">
             <Terminal className="w-4 h-4 text-indigo-400" />
             <h2 className="text-base font-display font-semibold text-slate-100">
-              1. Vercel Serverless Interactions + Gateway Relay
+              1. 100% Vercel Serverless Discord Setup
             </h2>
           </div>
 
@@ -239,16 +239,20 @@ export function DeployIntegrationsView() {
 
           <div className="pt-3 border-t border-slate-800 space-y-2 text-xs text-slate-400 leading-relaxed">
             <p className="font-medium text-slate-200">
-              24/7 Passive Replies &amp; @Mentions (MESSAGE_CREATE)
+              Zero VPS / Zero Render Required
             </p>
             <p>
-              Discord pushes slash commands, modals, and buttons directly to Vercel via HTTP.
-              For passive channel replies to webhook messages and <code className="text-slate-300">@Character</code> mentions,
-              run the included lightweight Gateway relay forwarding events to Vercel:
+              Character creation, summoning, memory inspection,{' '}
+              <code className="text-slate-300">/character chat</code>, and the{' '}
+              <strong className="text-slate-200">Reply</strong> button on every character message
+              all run 100% on Vercel Serverless with no external server.
             </p>
-            <code className="block px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 font-mono text-slate-200 overflow-x-auto">
-              VERCEL_MESSAGE_EVENT_URL={originUrl}/api/discord/message-event npm run gateway
-            </code>
+            <p className="text-[11px] text-slate-500">
+              Discord only sends passive plain-text <code className="text-slate-400">@Character</code>{' '}
+              mentions over a WebSocket Gateway—so on pure Vercel, users talk via the{' '}
+              <strong className="text-slate-400">Reply</strong> button or{' '}
+              <code className="text-slate-400">/character chat</code>.
+            </p>
           </div>
         </section>
 
