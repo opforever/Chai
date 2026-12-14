@@ -133,13 +133,46 @@ export function getStorageMode(): StorageMode {
   }
 }
 
+export function normalizeSupabaseUrl(raw: string): string {
+  const cleaned = raw.trim().replace(/^["']|["']$/g, '');
+  if (!cleaned) {
+    throw new Error('SUPABASE_URL is empty.');
+  }
+  if (/^postgres(ql)?:\/\//i.test(cleaned)) {
+    throw new Error(
+      'SUPABASE_URL must be your HTTPS Project URL (https://<project-ref>.supabase.co), not the Postgres database URI.'
+    );
+  }
+  const withScheme = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error('SUPABASE_URL is not a valid URL (expected https://<project-ref>.supabase.co).');
+  }
+
+  // Handle pasted Supabase Dashboard URLs: https://supabase.com/dashboard/project/<ref>/...
+  if (/^(app\.)?supabase\.com$/i.test(parsed.hostname)) {
+    const dashMatch = parsed.pathname.match(/\/(?:dashboard\/)?project\/([a-z0-9]+)/i);
+    if (dashMatch?.[1]) {
+      return `https://${dashMatch[1]}.supabase.co`;
+    }
+  }
+
+  // Strip any accidental trailing path like /rest/v1, /auth/v1, or /
+  return parsed.origin;
+}
+
 function getSupabase(): SupabaseClient {
   if (!supabaseClient) {
-    const url = process.env.SUPABASE_URL;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    if (!url || !key) {
+    const rawUrl = process.env.SUPABASE_URL;
+    const key = (process.env.SUPABASE_SERVICE_ROLE_KEY || '')
+      .trim()
+      .replace(/^["']|["']$/g, '');
+    if (!rawUrl || !key) {
       throw new Error('Supabase credentials are not configured.');
     }
+    const url = normalizeSupabaseUrl(rawUrl);
     supabaseClient = createClient(url, key, {
       auth: { persistSession: false, autoRefreshToken: false },
     });

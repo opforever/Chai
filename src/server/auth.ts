@@ -7,14 +7,21 @@ const DEFAULT_ADMIN_SCRYPT_HASH =
   'scrypt$80fd0dbba9235ee2471adb2e696d68fe$235445a2b8d3ba778cf84d50865e3f3d52e9e91d6ee4b8e5eb9b47c1141085097979739d1bd302c76216da9a98391549f299f13e14147e643983f772ecc5ff77';
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
-const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32);
 
 function getSigningKey(): Buffer {
   const configured = (process.env.SESSION_SECRET || '').trim();
   if (configured.length >= 16) {
     return crypto.createHash('sha256').update(configured).digest();
   }
-  return EPHEMERAL_SIGNING_KEY;
+  const anchor = [
+    (process.env.WEB_ADMIN_PASSWORD_HASH || '').trim() || DEFAULT_ADMIN_SCRYPT_HASH,
+    (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim(),
+    (process.env.DISCORD_PUBLIC_KEY || '').trim(),
+  ].join('|');
+  return crypto
+    .createHmac('sha256', 'harborcord-vercel-session-v1')
+    .update(anchor)
+    .digest();
 }
 
 export function hashPassword(password: string): string {
