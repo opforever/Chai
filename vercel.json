@@ -15,7 +15,7 @@
   "crons": [
     {
       "path": "/api/cron/consolidate",
-      "schedule": "*/15 * * * *"
+      "schedule": "0 0 * * *"
     }
   ]
 }
