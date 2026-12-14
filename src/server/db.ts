@@ -163,6 +163,23 @@ export function normalizeSupabaseUrl(raw: string): string {
   return parsed.origin;
 }
 
+function detectSupabaseKeyRole(key: string): string | null {
+  if (key.startsWith('sb_publishable_')) return 'anon';
+  if (key.startsWith('sb_secret_')) return 'service_role';
+  const parts = key.split('.');
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+        role?: string;
+      };
+      return typeof payload.role === 'string' ? payload.role : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 function getSupabase(): SupabaseClient {
   if (!supabaseClient) {
     const rawUrl = process.env.SUPABASE_URL;
@@ -171,6 +188,12 @@ function getSupabase(): SupabaseClient {
       .replace(/^["']|["']$/g, '');
     if (!rawUrl || !key) {
       throw new Error('Supabase credentials are not configured.');
+    }
+    const role = detectSupabaseKeyRole(key);
+    if (role === 'anon' || role === 'authenticated') {
+      throw new Error(
+        "SUPABASE_SERVICE_ROLE_KEY is set to a public 'anon' / publishable key. Replace it in Vercel with your secret 'service_role' (or 'sb_secret_...') key from Supabase Project Settings → API."
+      );
     }
     const url = normalizeSupabaseUrl(rawUrl);
     supabaseClient = createClient(url, key, {
