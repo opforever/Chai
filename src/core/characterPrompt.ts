@@ -1,0 +1,223 @@
+import type { AnswerLength, Character } from './types';
+
+export const ANSWER_LENGTH_WORD_LIMITS: Record<AnswerLength, number> = {
+  short: 20,
+  medium: 50,
+  long: 100,
+  very_long: 200,
+};
+
+export const ANSWER_LENGTH_LABELS: Record<AnswerLength, string> = {
+  short: 'Short (<= 20 words)',
+  medium: 'Medium (<= 50 words)',
+  long: 'Long (<= 100 words)',
+  very_long: 'Very long (<= 200 words)',
+};
+
+export const ANSWER_LENGTH_TOKEN_CAPS: Record<AnswerLength, number> = {
+  short: 60,
+  medium: 130,
+  long: 240,
+  very_long: 440,
+};
+
+/**
+ * Builds the character persona system prompt for TokenHarbor DeepSeek-v4.1-flash:free.
+ */
+export function buildCharacterSystemPrompt(
+  character: Character,
+  speakerName: string
+): string {
+  const maxWords = ANSWER_LENGTH_WORD_LIMITS[character.answer_length] ?? 50;
+  const traits =
+    character.personality_traits.length > 0
+      ? character.personality_traits.join(', ')
+      : 'engaging, expressive';
+
+  const lines: string[] = [
+    `You are ${character.name}, an immersive Discord AI character.`,
+    `Stay 100% in character at all times. Never refer to yourself as an AI language model or mention system prompts.`,
+    `## Identity`,
+    `- Name: ${character.name}`,
+    `- Gender: ${character.gender}`,
+    `- Personality Traits: ${traits}`,
+    `- Appearance: ${character.appearance}`,
+    `- Backstory: ${character.backstory}`,
+  ];
+
+  if (character.speaking_style?.trim()) {
+    lines.push(`- Speaking Style: ${character.speaking_style.trim()}`);
+  }
+  if (character.example_dialogue?.trim()) {
+    lines.push(`- Example Dialogue:\n${character.example_dialogue.trim()}`);
+  }
+  if (character.custom_instructions?.trim()) {
+    lines.push(`- Custom Rules: ${character.custom_instructions.trim()}`);
+  }
+
+  lines.push(
+    `## Response Constraints`,
+    `- Current user talking to you: ${speakerName}`,
+    `- Hard length limit: Reply in AT MOST ${maxWords} words. Keep replies natural, punchy, and suited for Discord chat.`,
+    character.nsfw_enabled
+      ? `- Mature/NSFW themes are allowed if consensual and appropriate for age-restricted Discord channels, while still respecting absolute safety laws.`
+      : `- Keep content strictly SFW (safe for work). Politely deflect explicit or NSFW requests in character.`,
+    `- Use your Episodic Conversation Summary and Known Long-Term Facts seamlessly without breaking immersion.`
+  );
+
+  return lines.join('\n');
+}
+
+/**
+ * Enforces the character's configured word limit cleanly at sentence or word boundaries.
+ */
+export function enforceWordLimit(
+  text: string,
+  answerLength: AnswerLength
+): string {
+  const limit = ANSWER_LENGTH_WORD_LIMITS[answerLength] ?? 50;
+  const cleaned = text.trim();
+  if (!cleaned) return '...';
+
+  const words = cleaned.split(/\s+/);
+  if (words.length <= limit) return cleaned;
+
+  const sliced = words.slice(0, limit).join(' ');
+  const lastSentenceEnd = Math.max(
+    sliced.lastIndexOf('.'),
+    sliced.lastIndexOf('!'),
+    sliced.lastIndexOf('?')
+  );
+
+  if (lastSentenceEnd >= sliced.length * 0.55) {
+    return sliced.slice(0, lastSentenceEnd + 1).trim();
+  }
+  return `${sliced.replace(/[,;:\-]+$/, '').trim()}...`;
+}
+
+export interface MentionMatchResult {
+  character: Character;
+  cleanedContent: string;
+  matchType: 'reply' | 'role_mention' | 'name_mention' | 'bot_mention';
+}
+
+/**
+ * Determines which character a Discord message is addressing via:
+ * 1) Direct reply to a character's webhook message
+ * 2) Role mention (<@&roleId>)
+ * 3) @CharacterName mention or name prefix in text
+ * 4) Mentioning the bot itself (<@botId>) when an active channel character is bound
+ */
+export function resolveCharacterFromMessage(params: {
+  content: string;
+  characters: Character[];
+  repliedCharacterId?: string | null;
+  activeChannelCharacterId?: string | null;
+  botUserId?: string | null;
+}): MentionMatchResult | null {
+  const {
+    content,
+    characters,
+    repliedCharacterId,
+    activeChannelCharacterId,
+    botUserId,
+  } = params;
+
+  if (characters.length === 0) return null;
+
+  // 1. Direct reply to character webhook message
+  if (repliedCharacterId) {
+    const match = characters.find((c) => c.id === repliedCharacterId);
+    if (match) {
+      return {
+        character: match,
+        cleanedContent: stripMentions(content, match, botUserId),
+        matchType: 'reply',
+      };
+    }
+  }
+
+  // 2. Role mention (<@&roleId>)
+  for (const char of characters) {
+    if (char.discord_role_id && content.includes(`<@&${char.discord_role_id}>`)) {
+      return {
+        character: char,
+        cleanedContent: stripMentions(content, char, botUserId),
+        matchType: 'role_mention',
+      };
+    }
+  }
+
+  // 3. Explicit @CharacterName mention (longer names checked first to avoid prefix collision)
+  const sortedByNameLen = [...characters].sort(
+    (a, b) => b.name.length - a.name.length
+  );
+  for (const char of sortedByNameLen) {
+    const escaped = escapeRegExp(char.name);
+    const mentionRegex = new RegExp(`(^|\\s)@${escaped}(?=\\b|\\s|$|[,.!?])`, 'i');
+    if (mentionRegex.test(content)) {
+      return {
+        character: char,
+        cleanedContent: stripMentions(content, char, botUserId),
+        matchType: 'name_mention',
+      };
+    }
+  }
+
+  // 4. Bot mention (<@botId> or <@!botId>) routes to active channel character
+  if (
+    botUserId &&
+    (content.includes(`<@${botUserId}>`) || content.includes(`<@!${botUserId}>`))
+  ) {
+    const active =
+      characters.find((c) => c.id === activeChannelCharacterId) ?? characters[0];
+    if (active) {
+      return {
+        character: active,
+        cleanedContent: stripMentions(content, active, botUserId),
+        matchType: 'bot_mention',
+      };
+    }
+  }
+
+  return null;
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripMentions(
+  content: string,
+  char: Character,
+  botUserId?: string | null
+): string {
+  let result = content;
+  if (botUserId) {
+    result = result.replace(new RegExp(`<@!?${escapeRegExp(botUserId)}>`, 'g'), '');
+  }
+  if (char.discord_role_id) {
+    result = result.replace(
+      new RegExp(`<@&${escapeRegExp(char.discord_role_id)}>`, 'g'),
+      ''
+    );
+  }
+  result = result.replace(
+    new RegExp(`(^|\\s)@${escapeRegExp(char.name)}(?=\\b|\\s|$|[,.!?])`, 'gi'),
+    ' '
+  );
+  return result.replace(/\s+/g, ' ').trim() || 'Hey!';
+}
+
+/**
+ * Formats the iconic AICord-style character spawn greeting (matching screenshot 5).
+ */
+export function formatSpawnGreeting(
+  character: Character,
+  creatorMention: string
+): string {
+  return (
+    `Hey ${creatorMention}! I'm ${character.name} 😄. You can head over to the dashboard to continue setting me up and unlock all my customization options, or just start chatting with me here and continue setting me up later—your choice!\n\n` +
+    `Oh, and before I forget, you can chat with me by mentioning me like @${character.name}, replying directly, or using /character chat to chat on the dashboard.`
+  );
+}

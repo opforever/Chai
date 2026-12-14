@@ -1,0 +1,655 @@
+import crypto from 'node:crypto';
+import express, { type Request, type Response } from 'express';
+import { verifyDiscordSignature } from '../core/discordCrypto';
+import {
+  formatSpawnGreeting,
+  resolveCharacterFromMessage,
+} from '../core/characterPrompt';
+import { DEFAULT_MEMORY_CONFIG } from '../core/memoryEngine';
+import type { AnswerLength, CharacterGender, FactCategory } from '../core/types';
+import {
+  addMemoryFacts,
+  checkDatabaseHealth,
+  clearCharacterMemory,
+  createCharacter,
+  deleteCharacter,
+  deleteMemoryFacts,
+  getCharacter,
+  getStorageMode,
+  listAllScopeMessages,
+  listCharacters,
+  listScopesForCharacter,
+  updateCharacter,
+} from './db';
+import {
+  issueSessionToken,
+  requireWebAdminAuth,
+  verifySessionToken,
+  verifyWebAdminPassword,
+} from './auth';
+import {
+  handleDiscordInteraction,
+  type DiscordInteractionPayload,
+} from './discordInteractions';
+import {
+  handleDiscordMessageEvent,
+  type DiscordGatewayMessageEvent,
+} from './discordMessageHandler';
+import { registerSlashCommands } from './discordRest';
+import { getGatewayStatus } from './gatewayWorker';
+import {
+  chatWithCharacter,
+  consolidateScopeMemory,
+  getMemorySnapshot,
+  runCronMemoryConsolidation,
+} from './memoryService';
+import {
+  getTokenHarborConfig,
+  testTokenHarborConnection,
+} from './tokenHarbor';
+
+interface RawBodyRequest extends Request {
+  rawBody?: Buffer;
+}
+
+const VALID_GENDERS = new Set<CharacterGender>([
+  'Male',
+  'Female',
+  'Non-binary',
+  'Other',
+]);
+const VALID_LENGTHS = new Set<AnswerLength>([
+  'short',
+  'medium',
+  'long',
+  'very_long',
+]);
+const VALID_FACT_CATEGORIES = new Set<FactCategory>([
+  'user_trait',
+  'relationship',
+  'event',
+  'preference',
+  'lore',
+  'general',
+]);
+
+function safeAvatarUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed.slice(0, 1024);
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) {
+    return trimmed.slice(0, 400_000);
+  }
+  return null;
+}
+
+function safeTimingEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function createApiApp() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  app.use(
+    express.json({
+      limit: '2mb',
+      verify: (req, _res, buf) => {
+        (req as RawBodyRequest).rawBody = buf;
+      },
+    })
+  );
+
+  // Health & Environment Status (never exposes secret values)
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const db = await checkDatabaseHealth();
+    const th = getTokenHarborConfig();
+    const gw = getGatewayStatus();
+    res.json({
+      ok: db.ok,
+      storageMode: db.mode,
+      databaseError: db.error ?? null,
+      tokenHarbor: {
+        configured: Boolean(th.apiKey),
+        baseUrl: th.baseUrl,
+        model: th.model,
+      },
+      discord: {
+        applicationIdConfigured: Boolean(process.env.DISCORD_APPLICATION_ID),
+        publicKeyConfigured: Boolean(process.env.DISCORD_PUBLIC_KEY),
+        botTokenConfigured: Boolean(process.env.DISCORD_BOT_TOKEN),
+        gatewayConnected: gw.connected,
+        gatewayTag: gw.tag,
+        gatewayError: gw.lastError,
+      },
+      memoryLimits: DEFAULT_MEMORY_CONFIG,
+    });
+  });
+
+  // Web Admin Authentication (scrypt-hashed password + HMAC Bearer token)
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const password =
+      typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!verifyWebAdminPassword(password)) {
+      res.status(401).json({ error: 'Invalid password.' });
+      return;
+    }
+    const session = issueSessionToken();
+    res.json({ ok: true, token: session.token, expiresAt: session.expiresAt });
+  });
+
+  app.get('/api/auth/verify', (req: Request, res: Response) => {
+    const authHeader = req.header('Authorization') || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!verifySessionToken(token)) {
+      res.status(401).json({ authenticated: false });
+      return;
+    }
+    res.json({ authenticated: true });
+  });
+
+  app.post('/api/tokenharbor/test', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    const result = await testTokenHarborConnection();
+    res.status(result.ok ? 200 : 503).json(result);
+  });
+
+  app.get('/api/schema', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const fs = await import('node:fs');
+      const path = await import('node:path');
+      const schemaPath = path.resolve(process.cwd(), 'supabase', 'schema.sql');
+      const sql = fs.existsSync(schemaPath)
+        ? fs.readFileSync(schemaPath, 'utf8')
+        : '-- See supabase/schema.sql in repository root';
+      res.json({ sql });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Characters CRUD (protected)
+  app.get('/api/characters', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const characters = await listCharacters();
+      res.json({ characters, storageMode: getStorageMode() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/characters', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      const appearance =
+        typeof body.appearance === 'string' ? body.appearance.trim() : '';
+      const backstory =
+        typeof body.backstory === 'string' ? body.backstory.trim() : '';
+
+      if (!name || !appearance || !backstory) {
+        res.status(400).json({
+          error: 'Name, appearance, and backstory are required.',
+        });
+        return;
+      }
+
+      const traitsRaw = Array.isArray(body.personality_traits)
+        ? body.personality_traits.map((t) => String(t))
+        : typeof body.personality_traits === 'string'
+          ? body.personality_traits.split(',')
+          : [];
+
+      const personality_traits = traitsRaw
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 12);
+
+      if (personality_traits.length === 0) {
+        res.status(400).json({
+          error: 'Please provide at least one personality trait.',
+        });
+        return;
+      }
+
+      const gender = VALID_GENDERS.has(body.gender as CharacterGender)
+        ? (body.gender as CharacterGender)
+        : 'Other';
+      const answer_length = VALID_LENGTHS.has(body.answer_length as AnswerLength)
+        ? (body.answer_length as AnswerLength)
+        : 'medium';
+
+      const created = await createCharacter({
+        creator_user_id:
+          typeof body.creator_user_id === 'string'
+            ? body.creator_user_id
+            : 'dashboard-user',
+        creator_username:
+          typeof body.creator_username === 'string' && body.creator_username.trim()
+            ? body.creator_username.trim().slice(0, 40)
+            : 'Creator',
+        name: name.slice(0, 60),
+        avatar_url: safeAvatarUrl(body.avatar_url),
+        personality_traits,
+        gender,
+        appearance: appearance.slice(0, 500),
+        backstory: backstory.slice(0, 1200),
+        answer_length,
+        nsfw_enabled: Boolean(body.nsfw_enabled),
+        speaking_style:
+          typeof body.speaking_style === 'string'
+            ? body.speaking_style.slice(0, 400)
+            : '',
+        example_dialogue:
+          typeof body.example_dialogue === 'string'
+            ? body.example_dialogue.slice(0, 600)
+            : '',
+        custom_instructions:
+          typeof body.custom_instructions === 'string'
+            ? body.custom_instructions.slice(0, 600)
+            : '',
+      });
+
+      const greeting = formatSpawnGreeting(
+        created,
+        `@${created.creator_username}`
+      );
+      res.status(201).json({ character: created, greeting });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.patch('/api/characters/:id', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const body = req.body as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+
+      if (typeof body.name === 'string' && body.name.trim()) {
+        patch.name = body.name.trim().slice(0, 60);
+      }
+      if (body.avatar_url !== undefined) {
+        patch.avatar_url = safeAvatarUrl(body.avatar_url);
+      }
+      if (body.personality_traits !== undefined) {
+        const traitsRaw = Array.isArray(body.personality_traits)
+          ? body.personality_traits.map((t) => String(t))
+          : typeof body.personality_traits === 'string'
+            ? body.personality_traits.split(',')
+            : [];
+        patch.personality_traits = traitsRaw.map((t) => t.trim()).filter(Boolean).slice(0, 12);
+      }
+      if (VALID_GENDERS.has(body.gender as CharacterGender)) {
+        patch.gender = body.gender;
+      }
+      if (typeof body.appearance === 'string' && body.appearance.trim()) {
+        patch.appearance = body.appearance.trim().slice(0, 500);
+      }
+      if (typeof body.backstory === 'string' && body.backstory.trim()) {
+        patch.backstory = body.backstory.trim().slice(0, 1200);
+      }
+      if (VALID_LENGTHS.has(body.answer_length as AnswerLength)) {
+        patch.answer_length = body.answer_length;
+      }
+      if (typeof body.nsfw_enabled === 'boolean') {
+        patch.nsfw_enabled = body.nsfw_enabled;
+      }
+      if (typeof body.speaking_style === 'string') {
+        patch.speaking_style = body.speaking_style.slice(0, 400);
+      }
+      if (typeof body.example_dialogue === 'string') {
+        patch.example_dialogue = body.example_dialogue.slice(0, 600);
+      }
+      if (typeof body.custom_instructions === 'string') {
+        patch.custom_instructions = body.custom_instructions.slice(0, 600);
+      }
+
+      const updated = await updateCharacter(id, patch);
+      if (!updated) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+      res.json({ character: updated });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/characters/:id', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const ok = await deleteCharacter(String(req.params.id));
+      if (!ok) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Direct character chat (also powers Dashboard chat)
+  app.post('/api/chat', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const characterId = typeof body.characterId === 'string' ? body.characterId : '';
+      const scopeKey =
+        typeof body.scopeKey === 'string' && body.scopeKey.trim()
+          ? body.scopeKey.trim()
+          : 'sim:main-channel';
+      const authorName =
+        typeof body.authorName === 'string' && body.authorName.trim()
+          ? body.authorName.trim().slice(0, 40)
+          : 'husSON';
+      const content = typeof body.content === 'string' ? body.content.trim() : '';
+
+      if (!characterId || !content) {
+        res.status(400).json({ error: 'characterId and content are required.' });
+        return;
+      }
+
+      const result = await chatWithCharacter({
+        characterId,
+        scopeKey,
+        authorId: 'dashboard-user',
+        authorName,
+        content: content.slice(0, 1500),
+      });
+
+      res.json(result);
+    } catch (err) {
+      const msg = (err as Error).message;
+      const status = /TOKENHARBOR_API_KEY/i.test(msg) ? 503 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  // Authentic Discord Channel Simulator: resolves reply-to OR @CharacterName mention automatically
+  app.get('/api/simulator/messages', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const scopeKey =
+        typeof req.query.scopeKey === 'string' && req.query.scopeKey.trim()
+          ? req.query.scopeKey.trim()
+          : 'sim:main-channel';
+      const messages = await listAllScopeMessages(scopeKey, 60);
+      res.json({ messages, scopeKey });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/simulator/message', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const scopeKey =
+        typeof body.scopeKey === 'string' && body.scopeKey.trim()
+          ? body.scopeKey.trim()
+          : 'sim:main-channel';
+      const authorName =
+        typeof body.authorName === 'string' && body.authorName.trim()
+          ? body.authorName.trim().slice(0, 40)
+          : 'husSON';
+      const content = typeof body.content === 'string' ? body.content.trim() : '';
+      const repliedCharacterId =
+        typeof body.repliedCharacterId === 'string' ? body.repliedCharacterId : null;
+      const activeChannelCharacterId =
+        typeof body.activeChannelCharacterId === 'string'
+          ? body.activeChannelCharacterId
+          : null;
+      const replyToMessageId =
+        typeof body.replyToMessageId === 'string' ? body.replyToMessageId : null;
+
+      if (!content) {
+        res.status(400).json({ error: 'Message content cannot be empty.' });
+        return;
+      }
+
+      const characters = await listCharacters();
+      const resolved = resolveCharacterFromMessage({
+        content,
+        characters,
+        repliedCharacterId,
+        activeChannelCharacterId,
+      });
+
+      if (!resolved) {
+        res.status(400).json({
+          error:
+            'No character addressed. Mention @CharacterName or click Reply on a character message.',
+        });
+        return;
+      }
+
+      const result = await chatWithCharacter({
+        characterId: resolved.character.id,
+        scopeKey,
+        authorId: 'dashboard-user',
+        authorName,
+        content: resolved.cleanedContent,
+        replyToId: replyToMessageId,
+      });
+
+      res.json({
+        ...result,
+        matchedCharacter: resolved.character,
+        matchType: resolved.matchType,
+      });
+    } catch (err) {
+      const msg = (err as Error).message;
+      const status = /TOKENHARBOR_API_KEY/i.test(msg) ? 503 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  // Working Memory Inspection & Management
+  app.get('/api/memory/:characterId/scopes', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const scopes = await listScopesForCharacter(String(req.params.characterId));
+      res.json({ scopes });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.get('/api/memory/:characterId', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const scopeKey =
+        typeof req.query.scopeKey === 'string' && req.query.scopeKey.trim()
+          ? req.query.scopeKey.trim()
+          : 'sim:main-channel';
+      const snapshot = await getMemorySnapshot(String(req.params.characterId), scopeKey);
+      if (!snapshot) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memory/:characterId/consolidate', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const scopeKey =
+        typeof req.body?.scopeKey === 'string' && req.body.scopeKey.trim()
+          ? req.body.scopeKey.trim()
+          : 'sim:main-channel';
+      const snapshot = await consolidateScopeMemory(
+        String(req.params.characterId),
+        scopeKey,
+        true
+      );
+      if (!snapshot) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/memory/:characterId/facts', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const characterId = String(req.params.characterId);
+      const char = await getCharacter(characterId);
+      if (!char) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+      const scopeKey =
+        typeof req.body?.scopeKey === 'string' && req.body.scopeKey.trim()
+          ? req.body.scopeKey.trim()
+          : 'sim:main-channel';
+      const factText =
+        typeof req.body?.fact_text === 'string' ? req.body.fact_text.trim() : '';
+      if (factText.length < 6) {
+        res.status(400).json({ error: 'Fact must be at least 6 characters.' });
+        return;
+      }
+      const category = VALID_FACT_CATEGORIES.has(req.body?.category as FactCategory)
+        ? (req.body.category as FactCategory)
+        : 'general';
+      const importance =
+        typeof req.body?.importance === 'number'
+          ? Math.max(1, Math.min(10, Math.round(req.body.importance)))
+          : 7;
+
+      await addMemoryFacts(characterId, scopeKey, [
+        { fact_text: factText, category, importance },
+      ]);
+      const snapshot = await getMemorySnapshot(characterId, scopeKey);
+      res.status(201).json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/memory/:characterId/facts/:factId', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const scopeKey =
+        typeof req.query.scopeKey === 'string' && req.query.scopeKey.trim()
+          ? req.query.scopeKey.trim()
+          : 'sim:main-channel';
+      await deleteMemoryFacts([String(req.params.factId)]);
+      const snapshot = await getMemorySnapshot(String(req.params.characterId), scopeKey);
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/memory/:characterId', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const scopeKey =
+        typeof req.query.scopeKey === 'string' && req.query.scopeKey.trim()
+          ? req.query.scopeKey.trim()
+          : 'sim:main-channel';
+      await clearCharacterMemory(String(req.params.characterId), scopeKey);
+      const snapshot = await getMemorySnapshot(String(req.params.characterId), scopeKey);
+      res.json(snapshot);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Discord Serverless Interactions Endpoint (Vercel 24/7 HTTP Webhook)
+  app.post('/api/discord/interactions', async (req: Request, res: Response) => {
+    const publicKeyHex = process.env.DISCORD_PUBLIC_KEY;
+    const signatureHex = req.header('X-Signature-Ed25519');
+    const timestamp = req.header('X-Signature-Timestamp');
+    const rawBody = (req as RawBodyRequest).rawBody ?? JSON.stringify(req.body);
+
+    const isValid = verifyDiscordSignature({
+      rawBody,
+      signatureHex,
+      timestamp,
+      publicKeyHex,
+    });
+
+    if (!isValid) {
+      res.status(401).send('Invalid request signature');
+      return;
+    }
+
+    try {
+      const payload = req.body as DiscordInteractionPayload;
+      const responsePayload = await handleDiscordInteraction(payload);
+      res.json(responsePayload);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Discord Gateway HTTP Relay Bridge (allows tiny Gateway worker to forward MESSAGE_CREATE to Vercel)
+  app.post('/api/discord/message-event', async (req: Request, res: Response) => {
+    const expectedSecret = (process.env.GATEWAY_RELAY_SECRET || '').trim();
+    if (expectedSecret) {
+      const authHeader = req.header('Authorization') || '';
+      const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+      if (!token || !safeTimingEqual(token, expectedSecret)) {
+        res.status(401).json({ error: 'Unauthorized gateway relay token.' });
+        return;
+      }
+    }
+
+    try {
+      const event = req.body as DiscordGatewayMessageEvent;
+      const outcome = await handleDiscordMessageEvent(event);
+      res.json(outcome);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Register Discord Slash Commands via UI or API (protected)
+  app.post('/api/discord/register-commands', requireWebAdminAuth, async (req: Request, res: Response) => {
+    const applicationId = (process.env.DISCORD_APPLICATION_ID || '').trim();
+    const botToken = (process.env.DISCORD_BOT_TOKEN || '').trim();
+    const guildId =
+      typeof req.body?.guildId === 'string' && req.body.guildId.trim()
+        ? req.body.guildId.trim()
+        : undefined;
+
+    if (!applicationId || !botToken) {
+      res.status(400).json({
+        error:
+          'DISCORD_APPLICATION_ID and DISCORD_BOT_TOKEN must be configured in server environment variables.',
+      });
+      return;
+    }
+
+    try {
+      const result = await registerSlashCommands({ applicationId, botToken, guildId });
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Vercel Cron: Background Working Memory Consolidation
+  app.get('/api/cron/consolidate', async (req: Request, res: Response) => {
+    const cronSecret = (process.env.CRON_SECRET || '').trim();
+    if (cronSecret) {
+      const auth = req.header('Authorization') || '';
+      const provided = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+      if (!provided || !safeTimingEqual(provided, cronSecret)) {
+        res.status(401).json({ error: 'Unauthorized cron trigger.' });
+        return;
+      }
+    }
+
+    try {
+      const summary = await runCronMemoryConsolidation();
+      res.json({ ok: true, ...summary });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  return app;
+}

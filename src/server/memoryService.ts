@@ -1,0 +1,259 @@
+import { buildCharacterSystemPrompt, enforceWordLimit } from '../core/characterPrompt';
+import {
+  assemblePromptContext,
+  DEFAULT_MEMORY_CONFIG,
+  evictExcessFacts,
+  trimWorkingWindow,
+} from '../core/memoryEngine';
+import type { MemorySnapshot } from '../core/types';
+import {
+  addMemoryFacts,
+  appendMemoryMessage,
+  archiveMemoryMessages,
+  deleteMemoryFacts,
+  getCharacter,
+  getMemoryState,
+  listActiveMemoryScopes,
+  listActiveWorkingMessages,
+  listMemoryFacts,
+  touchFactsAccessed,
+  upsertMemoryState,
+} from './db';
+import {
+  consolidateMemoryWithLLM,
+  extractDurableFactsWithLLM,
+  generateCharacterReply,
+} from './tokenHarbor';
+
+export async function getMemorySnapshot(
+  characterId: string,
+  scopeKey: string
+): Promise<MemorySnapshot | null> {
+  const character = await getCharacter(characterId);
+  if (!character) return null;
+
+  const [state, workingMessages, facts] = await Promise.all([
+    getMemoryState(characterId, scopeKey),
+    listActiveWorkingMessages(characterId, scopeKey),
+    listMemoryFacts(characterId, scopeKey),
+  ]);
+
+  const assembled = assemblePromptContext({
+    systemPrompt: buildCharacterSystemPrompt(character, 'User'),
+    rollingSummary: state.rolling_summary,
+    facts,
+    workingMessages,
+    currentUserMessage: { authorName: 'User', content: '' },
+    config: DEFAULT_MEMORY_CONFIG,
+  });
+
+  return {
+    character_id: characterId,
+    scope_key: scopeKey,
+    state,
+    workingMessages,
+    facts,
+    budget: assembled.budget,
+  };
+}
+
+export async function consolidateScopeMemory(
+  characterId: string,
+  scopeKey: string,
+  force = false
+): Promise<MemorySnapshot | null> {
+  const character = await getCharacter(characterId);
+  if (!character) return null;
+
+  const [state, activeMessages, facts] = await Promise.all([
+    getMemoryState(characterId, scopeKey),
+    listActiveWorkingMessages(characterId, scopeKey),
+    listMemoryFacts(characterId, scopeKey),
+  ]);
+
+  let updatedState = state;
+  const trimResult = trimWorkingWindow(activeMessages, DEFAULT_MEMORY_CONFIG);
+
+  const shouldCompact =
+    trimResult.evicted.length > 0 ||
+    (force && activeMessages.length > 4);
+
+  if (shouldCompact) {
+    const toEvict =
+      trimResult.evicted.length > 0
+        ? trimResult.evicted
+        : activeMessages.slice(0, Math.max(1, activeMessages.length - 4));
+
+    const nextSummary = await consolidateMemoryWithLLM({
+      existingSummary: state.rolling_summary,
+      evictedMessages: toEvict,
+      characterName: character.name,
+      maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
+    });
+
+    await archiveMemoryMessages(toEvict.map((m) => m.id));
+    updatedState = await upsertMemoryState({
+      ...state,
+      rolling_summary: nextSummary,
+      last_consolidated_at: new Date().toISOString(),
+    });
+  }
+
+  // Enforce Tier 3 fact store ceiling
+  const { evictedIds } = evictExcessFacts(facts, DEFAULT_MEMORY_CONFIG.maxStoredFacts);
+  if (evictedIds.length > 0) {
+    await deleteMemoryFacts(evictedIds);
+  }
+
+  return getMemorySnapshot(characterId, scopeKey);
+}
+
+export interface ChatTurnResult {
+  reply: string;
+  model: string;
+  latencyMs: number;
+  usage: {
+    prompt_tokens: number;
+    completion_tokens: number;
+    total_tokens: number;
+  };
+  snapshot: MemorySnapshot;
+}
+
+export async function chatWithCharacter(params: {
+  characterId: string;
+  scopeKey: string;
+  authorId: string;
+  authorName: string;
+  content: string;
+  discordMessageId?: string | null;
+  replyToId?: string | null;
+}): Promise<ChatTurnResult> {
+  const character = await getCharacter(params.characterId);
+  if (!character) {
+    throw new Error('Character not found.');
+  }
+
+  const cleanInput = params.content.trim();
+  if (!cleanInput) {
+    throw new Error('Message content cannot be empty.');
+  }
+
+  const [state, activeMessages, facts] = await Promise.all([
+    getMemoryState(character.id, params.scopeKey),
+    listActiveWorkingMessages(character.id, params.scopeKey),
+    listMemoryFacts(character.id, params.scopeKey),
+  ]);
+
+  const systemPrompt = buildCharacterSystemPrompt(character, params.authorName);
+  const assembled = assemblePromptContext({
+    systemPrompt,
+    rollingSummary: state.rolling_summary,
+    facts,
+    workingMessages: activeMessages,
+    currentUserMessage: {
+      authorName: params.authorName,
+      content: cleanInput,
+    },
+    config: DEFAULT_MEMORY_CONFIG,
+  });
+
+  if (assembled.injectedFacts.length > 0) {
+    void touchFactsAccessed(assembled.injectedFacts.map((f) => f.id)).catch(() => {});
+  }
+
+  const completion = await generateCharacterReply(
+    assembled.messages,
+    character.answer_length
+  );
+  const boundedReply = enforceWordLimit(completion.content, character.answer_length);
+
+  // Persist user turn and assistant turn
+  const userMsg = await appendMemoryMessage({
+    character_id: character.id,
+    scope_key: params.scopeKey,
+    role: 'user',
+    author_id: params.authorId,
+    author_name: params.authorName,
+    content: cleanInput,
+    discord_message_id: params.discordMessageId ?? null,
+    reply_to_id: params.replyToId ?? null,
+  });
+
+  const assistantMsg = await appendMemoryMessage({
+    character_id: character.id,
+    scope_key: params.scopeKey,
+    role: 'assistant',
+    author_id: character.id,
+    author_name: character.name,
+    content: boundedReply,
+    discord_message_id: null,
+    reply_to_id: userMsg.id,
+  });
+
+  // Update turn counter and enforce Tier 1 working memory cap immediately
+  const nextActive = [...activeMessages, userMsg, assistantMsg];
+  const trimAfterTurn = trimWorkingWindow(nextActive, DEFAULT_MEMORY_CONFIG);
+
+  let nextSummary = state.rolling_summary;
+  let lastConsolidated = state.last_consolidated_at;
+
+  if (trimAfterTurn.evicted.length > 0) {
+    nextSummary = await consolidateMemoryWithLLM({
+      existingSummary: state.rolling_summary,
+      evictedMessages: trimAfterTurn.evicted,
+      characterName: character.name,
+      maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
+    });
+    await archiveMemoryMessages(trimAfterTurn.evicted.map((m) => m.id));
+    lastConsolidated = new Date().toISOString();
+  }
+
+  await upsertMemoryState({
+    ...state,
+    rolling_summary: nextSummary,
+    total_turns: state.total_turns + 1,
+    last_consolidated_at: lastConsolidated,
+  });
+
+  // Extract durable facts (Tier 3) and enforce storage ceiling
+  const extracted = await extractDurableFactsWithLLM({
+    userMessage: cleanInput,
+    assistantReply: boundedReply,
+    authorName: params.authorName,
+    characterName: character.name,
+  });
+
+  if (extracted.length > 0) {
+    await addMemoryFacts(character.id, params.scopeKey, extracted);
+    const allFacts = await listMemoryFacts(character.id, params.scopeKey);
+    const { evictedIds } = evictExcessFacts(
+      allFacts,
+      DEFAULT_MEMORY_CONFIG.maxStoredFacts
+    );
+    if (evictedIds.length > 0) {
+      await deleteMemoryFacts(evictedIds);
+    }
+  }
+
+  const snapshot = (await getMemorySnapshot(character.id, params.scopeKey))!;
+  return {
+    reply: boundedReply,
+    model: completion.model,
+    latencyMs: completion.latencyMs,
+    usage: completion.usage,
+    snapshot,
+  };
+}
+
+export async function runCronMemoryConsolidation(): Promise<{
+  processedScopes: number;
+}> {
+  const scopes = await listActiveMemoryScopes();
+  let processedScopes = 0;
+  for (const s of scopes) {
+    await consolidateScopeMemory(s.character_id, s.scope_key, false);
+    processedScopes += 1;
+  }
+  return { processedScopes };
+}

@@ -1,0 +1,6 @@
+{
+  "name": "HarborCord",
+  "description": "AICord-style AI character Discord bot powered by TokenHarbor DeepSeek-v4.1-flash:free, Supabase memory persistence, and Vercel serverless hosting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
