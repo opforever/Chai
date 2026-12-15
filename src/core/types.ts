@@ -198,6 +198,29 @@ export interface DebateResult {
   totalTokens: number;
   halted?: boolean;
   haltedBy?: string | null;
+  pausedForContinuation?: boolean;
+  nextRound?: number;
+  nextSpeaker?: 'A' | 'B';
+}
+
+export interface DebateCheckpoint {
+  debateId: string;
+  characterAId: string;
+  characterBId: string;
+  topic: string;
+  totalRounds: number;
+  scopeKey: string;
+  channelId: string | null;
+  guildId?: string;
+  stanceA?: string;
+  stanceB?: string;
+  nextRound: number;
+  nextSpeaker: 'A' | 'B';
+  recentTurns: DebateTurn[];
+  totalTokens: number;
+  turnsCompleted: number;
+  startedAtMs: number;
+  updatedAt: string;
 }
 
 export interface AppSettings {
@@ -236,6 +259,7 @@ export interface DebateSessionState {
   halt_requested: boolean;
   halted_by: string | null;
   current_round: number;
+  turns_completed?: number;
   total_rounds: number;
   started_at: string;
   updated_at: string;

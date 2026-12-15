@@ -44,6 +44,8 @@ import {
 } from './auth.js';
 import {
   handleDiscordInteraction,
+  resumeDiscordDebateChunk,
+  verifyDebateContinuation,
   type DiscordInteractionPayload,
 } from './discordInteractions.js';
 import {
@@ -1030,6 +1032,8 @@ export function createApiApp() {
         return;
       }
 
+      await updateDebateSessionRound(debateId, round, transcript.length + 1);
+
       if (discordChannelId && botToken) {
         const turnChar = speaker === 'A' ? characterA : characterB;
         await sendCharacterWebhookMessage({
@@ -1262,6 +1266,35 @@ export function createApiApp() {
         scheduleBackground: (task) => waitUntil(task),
       });
       res.json(responsePayload);
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Serverless continuation webhook for long multi-round Discord debates (>3 min)
+  app.post('/api/discord/debate-continue', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const debateId = typeof body.debateId === 'string' ? body.debateId.trim() : '';
+      const ts = Number(body.ts);
+      const sig = typeof body.sig === 'string' ? body.sig.trim() : '';
+
+      if (!verifyDebateContinuation(debateId, ts, sig)) {
+        res.status(401).json({ error: 'Invalid or expired debate continuation signature.' });
+        return;
+      }
+
+      const task = resumeDiscordDebateChunk(debateId).catch(async (err) => {
+        await appendActivityLog({
+          level: 'error',
+          source: 'system',
+          title: 'Debate continuation worker error',
+          detail: (err as Error).message || 'Unknown error resuming debate chunk',
+        });
+      });
+
+      waitUntil(task);
+      res.status(202).json({ ok: true, accepted: true, debateId });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

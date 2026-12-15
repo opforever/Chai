@@ -91,8 +91,6 @@ export async function callTokenHarborChat(params: {
         signal: controller.signal,
       });
 
-      clearTimeout(timer);
-
       if (response.status === 429 || response.status >= 500) {
         const errBody = await response.text();
         lastError = new Error(
@@ -138,13 +136,14 @@ export async function callTokenHarborChat(params: {
         latencyMs: Date.now() - startedAt,
       };
     } catch (err) {
-      clearTimeout(timer);
       lastError = err as Error;
       if (attempt < maxRetries && (lastError.name === 'AbortError' || /fetch/i.test(lastError.message))) {
         await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
         continue;
       }
       throw lastError;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

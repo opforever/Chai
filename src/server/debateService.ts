@@ -293,6 +293,14 @@ export async function runCharacterDebate(params: {
   stanceA?: string;
   stanceB?: string;
   delayBetweenTurnsMs?: number;
+  maxChunkDurationMs?: number;
+  resumeFrom?: {
+    nextRound: number;
+    nextSpeaker: 'A' | 'B';
+    priorTurns: DebateTurn[];
+    priorTotalTokens: number;
+    priorStartedAtMs: number;
+  } | null;
   onTurnReady?: (turn: DebateTurn) => Promise<void> | void;
 }): Promise<DebateResult> {
   const cleanTopic = params.topic.trim();
@@ -326,32 +334,61 @@ export async function runCharacterDebate(params: {
         ? settings.debateDelayMs
         : 0;
 
-  await startDebateSession({
-    id: debateId,
-    scopeKey,
-    channelId: params.channelId ?? null,
-    characterAName: characterA.name,
-    characterBName: characterB.name,
-    topic: cleanTopic,
-    totalRounds: rounds,
-  });
+  const isResume = Boolean(params.resumeFrom);
+  if (!isResume) {
+    await startDebateSession({
+      id: debateId,
+      scopeKey,
+      channelId: params.channelId ?? null,
+      characterAName: characterA.name,
+      characterBName: characterB.name,
+      topic: cleanTopic,
+      totalRounds: rounds,
+    });
+  }
 
-  const turns: DebateTurn[] = [];
-  const startedAt = Date.now();
-  let totalTokens = 0;
+  const turns: DebateTurn[] = [...(params.resumeFrom?.priorTurns ?? [])];
+  const overallStartedAt = params.resumeFrom?.priorStartedAtMs ?? Date.now();
+  const chunkStartedAt = Date.now();
+  let totalTokens = params.resumeFrom?.priorTotalTokens ?? 0;
+  let turnsThisChunk = 0;
   let halted = false;
   let haltedBy: string | null = null;
+  let pausedForContinuation = false;
+  let nextRound: number | undefined;
+  let nextSpeaker: 'A' | 'B' | undefined;
+  let errored = false;
+
+  const startRound = Math.max(1, params.resumeFrom?.nextRound ?? 1);
+  const startSpeaker: 'A' | 'B' = params.resumeFrom?.nextSpeaker ?? 'A';
 
   try {
-    for (let round = 1; round <= rounds; round++) {
-      await updateDebateSessionRound(debateId, round);
-      for (const speaker of ['A', 'B'] as const) {
+    for (let round = startRound; round <= rounds; round++) {
+      const speakers: Array<'A' | 'B'> =
+        round === startRound && startSpeaker === 'B' ? ['B'] : ['A', 'B'];
+
+      for (const speaker of speakers) {
         const preCheck = await isDebateHalted(debateId, scopeKey);
         if (preCheck.halted) {
           halted = true;
           haltedBy = preCheck.haltedBy;
           break;
         }
+
+        if (
+          typeof params.maxChunkDurationMs === 'number' &&
+          params.maxChunkDurationMs > 0 &&
+          turnsThisChunk > 0 &&
+          Date.now() - chunkStartedAt >= params.maxChunkDurationMs
+        ) {
+          pausedForContinuation = true;
+          nextRound = round;
+          nextSpeaker = speaker;
+          await updateDebateSessionRound(debateId, round, turns.length);
+          break;
+        }
+
+        await updateDebateSessionRound(debateId, round, turns.length);
 
         const turn = await runDebateTurn({
           characterA,
@@ -360,7 +397,7 @@ export async function runCharacterDebate(params: {
           round,
           totalRounds: rounds,
           speaker,
-          transcript: turns,
+          transcript: turns.slice(-24),
           scopeKey,
           stanceA: params.stanceA,
           stanceB: params.stanceB,
@@ -375,7 +412,10 @@ export async function runCharacterDebate(params: {
         }
 
         turns.push(turn);
+        turnsThisChunk += 1;
         totalTokens += turn.total_tokens;
+        await updateDebateSessionRound(debateId, round, turns.length);
+
         if (params.onTurnReady) {
           await params.onTurnReady(turn);
         }
@@ -390,18 +430,29 @@ export async function runCharacterDebate(params: {
           }
         }
       }
-      if (halted) break;
+      if (halted || pausedForContinuation) break;
     }
 
-    await recordDebateInMemory({
-      characterA,
-      characterB,
-      topic: cleanTopic,
-      turns,
-      scopeKey,
-    });
+    if (!pausedForContinuation) {
+      await recordDebateInMemory({
+        characterA,
+        characterB,
+        topic: cleanTopic,
+        turns,
+        scopeKey,
+      });
+    }
+  } catch (err) {
+    errored = true;
+    throw err;
   } finally {
-    await finishDebateSession(debateId, halted ? 'halted' : 'completed', haltedBy);
+    if (!pausedForContinuation) {
+      await finishDebateSession(
+        debateId,
+        halted || errored ? 'halted' : 'completed',
+        haltedBy ?? (errored ? 'Error (aborted)' : null)
+      );
+    }
   }
 
   return {
@@ -411,9 +462,12 @@ export async function runCharacterDebate(params: {
     characterA,
     characterB,
     turns,
-    totalLatencyMs: Date.now() - startedAt,
+    totalLatencyMs: Date.now() - overallStartedAt,
     totalTokens,
     halted,
     haltedBy,
+    pausedForContinuation,
+    nextRound,
+    nextSpeaker,
   };
 }

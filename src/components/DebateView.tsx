@@ -126,6 +126,14 @@ export function DebateView({
   }, []);
 
   useEffect(() => {
+    if (activeRemoteDebates.length === 0) return;
+    const timer = setInterval(() => {
+      loadActiveDebates();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [activeRemoteDebates.length]);
+
+  useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [turns.length, activeStatus]);
 
@@ -338,10 +346,17 @@ export function DebateView({
               Active debate in progress:{' '}
               {activeRemoteDebates
                 .filter((d) => d.id !== activeDebateId)
-                .map(
-                  (d) =>
-                    `${d.character_a_name} vs ${d.character_b_name} (Round ${d.current_round}/${d.total_rounds})`
-                )
+                .map((d) => {
+                  const ageSec = Math.max(
+                    0,
+                    Math.round((Date.now() - Date.parse(d.updated_at || d.started_at)) / 1000)
+                  );
+                  const turnsLabel =
+                    typeof d.turns_completed === 'number' && d.turns_completed > 0
+                      ? `, ${d.turns_completed} turns`
+                      : '';
+                  return `${d.character_a_name} vs ${d.character_b_name} (Round ${d.current_round}/${d.total_rounds}${turnsLabel} · heartbeat ${ageSec}s ago)`;
+                })
                 .join(' · ')}
             </span>
           </div>

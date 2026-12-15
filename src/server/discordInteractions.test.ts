@@ -4,6 +4,7 @@ import nacl from 'tweetnacl';
 import {
   extractModalValues,
   handleDiscordInteraction,
+  signDebateContinuation,
   type DiscordInteractionPayload,
 } from './discordInteractions';
 import { DISCORD_INTERACTION_TYPE, DISCORD_RESPONSE_TYPE } from '../core/discordCrypto';
@@ -1126,3 +1127,236 @@ test('Settings API unlocks custom debate max rounds and /halt stops active debat
     else process.env.TOKENHARBOR_API_KEY = origThKey;
   }
 });
+
+test('Stale debate session without heartbeat is automatically cleared and logged as an error', async () => {
+  const {
+    clearActivityLogs,
+    getDebateSessionById,
+    listActiveDebateSessions,
+    listActivityLogs,
+    startDebateSession,
+  } = await import('./db');
+
+  await clearActivityLogs();
+  const staleId = '00000000-0000-4000-8000-000000000888';
+  await startDebateSession({
+    id: staleId,
+    scopeKey: 'channel:ch-stale',
+    channelId: 'ch-stale',
+    characterAName: 'Joker',
+    characterBName: 'Zlip Zlop',
+    topic: 'Stale crash test',
+    totalRounds: 50,
+  });
+
+  // Backdate updated_at/started_at? Instead pass tight staleMsOverride = 1ms after a 15ms wait
+  await new Promise((r) => setTimeout(r, 20));
+
+  const active = await listActiveDebateSessions(10);
+  assert.equal(active.some((s) => s.id === staleId), false);
+
+  const reconciled = await getDebateSessionById(staleId);
+  assert.equal(reconciled?.status, 'halted');
+  assert.match(reconciled?.halted_by || '', /Worker Timeout/);
+
+  const logs = await listActivityLogs(10);
+  const stallLog = logs.find(
+    (l) => l.level === 'error' && l.title.includes('Debate stalled at Round 1/50')
+  );
+  assert.ok(stallLog, 'Expected an error log when stale debate worker was recovered');
+  assert.match(stallLog.detail, /stopped sending heartbeats/i);
+
+  // Calling listActiveDebateSessions again must NOT log duplicate stall errors
+  await listActiveDebateSessions(10);
+  const logsAfter = await listActivityLogs(10);
+  const duplicateCount = logsAfter.filter((l) =>
+    l.title.includes('Debate stalled at Round 1/50')
+  ).length;
+  assert.equal(duplicateCount, 1);
+  await clearActivityLogs();
+});
+
+test('Long Discord debate hands off seamlessly across serverless chunks via /api/discord/debate-continue', async () => {
+  const http = await import('node:http');
+  const { createApiApp } = await import('./app');
+  const {
+    clearActivityLogs,
+    createCharacter,
+    deleteCharacter,
+    listActiveDebateSessions,
+    listActivityLogs,
+    resetAppSettings,
+    saveAppSettings,
+  } = await import('./db');
+
+  await clearActivityLogs();
+  await resetAppSettings();
+  await saveAppSettings({ debateDelayMs: 0, debateMaxRounds: 25 });
+
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origThKey = process.env.TOKENHARBOR_API_KEY;
+  const origAppUrl = process.env.APP_URL;
+  const origFetch = globalThis.fetch;
+
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+  process.env.TOKENHARBOR_API_KEY = 'test-th-key';
+
+  const charA = await createCharacter({
+    name: 'ChunkA',
+    personality_traits: ['calm'],
+    gender: 'Male',
+    appearance: 'Silver jacket',
+    backstory: 'Debates cleanly across chunks.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: 'g-chunk',
+  });
+  const charB = await createCharacter({
+    name: 'ChunkB',
+    personality_traits: ['sharp'],
+    gender: 'Female',
+    appearance: 'Emerald coat',
+    backstory: 'Replies quickly.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: 'g-chunk',
+  });
+
+  const postedRounds: string[] = [];
+  const channelBanners: string[] = [];
+  let turnSeq = 0;
+
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    url: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const u = String(url);
+    const bodyText = typeof init?.body === 'string' ? init.body : '';
+    if (u.includes('/api/discord/debate-continue')) {
+      return origFetch(url, init);
+    }
+    if (u.includes('/chat/completions')) {
+      turnSeq += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: `Chunked debate line ${turnSeq}.` } }],
+          usage: { total_tokens: 25 },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith('/channels/ch-chunk/webhooks')) {
+      return new Response(
+        JSON.stringify([{ id: 'wh-c1', token: 'tok-c1', name: 'HarborCord Personas' }]),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/webhooks/wh-c1/tok-c1')) {
+      const parsed = JSON.parse(bodyText) as { content?: string };
+      postedRounds.push(parsed.content || '');
+      return new Response(JSON.stringify({ id: `wh-c-${postedRounds.length}` }), { status: 200 });
+    }
+    if (u.includes('/channels/ch-chunk/messages')) {
+      const parsed = JSON.parse(bodyText) as { content?: string };
+      channelBanners.push(parsed.content || '');
+      return new Response(JSON.stringify({ id: `ch-c-${channelBanners.length}` }), { status: 200 });
+    }
+    if (u.includes('/webhooks/app-chunk/')) {
+      return new Response(JSON.stringify({ id: 'orig-chunk' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  process.env.APP_URL = baseUrl;
+
+  try {
+    // 1. Unsigned /api/discord/debate-continue must fail with 401
+    const badCont = await origFetch(`${baseUrl}/api/discord/debate-continue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ debateId: 'fake', ts: Date.now(), sig: 'bad-sig' }),
+    });
+    assert.equal(badCont.status, 401);
+
+    // 2. Run a 2-round (4-turn) debate with 1ms chunk budget -> forces handoff cleanly across chunks!
+    const chunk1Tasks: Promise<void>[] = [];
+    const ack = await handleDiscordInteraction(
+      {
+        id: 'int-chunk-deb',
+        application_id: 'app-chunk',
+        type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+        token: 'tok-chunk',
+        guild_id: 'g-chunk',
+        channel_id: 'ch-chunk',
+        member: { user: { id: 'u-chunk', username: 'ChunkRunner' } },
+        data: {
+          name: 'debate',
+          options: [
+            { name: 'character1', type: 3, value: 'ChunkA' },
+            { name: 'character2', type: 3, value: 'ChunkB' },
+            { name: 'topic', type: 3, value: 'Multi-chunk serverless continuity' },
+            { name: 'rounds', type: 4, value: 2 },
+          ],
+        },
+      },
+      {
+        scheduleBackground: (t) => chunk1Tasks.push(t),
+        maxDebateChunkDurationMs: 1,
+        debateContinueDispatcher: async (debateId) => {
+          const ts = Date.now();
+          const sig = signDebateContinuation(debateId, ts);
+          const handoffRes = await origFetch(`${baseUrl}/api/discord/debate-continue`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ debateId, ts, sig }),
+          });
+          assert.equal(handoffRes.status, 202);
+        },
+      }
+    );
+    assert.equal(ack.type, DISCORD_RESPONSE_TYPE.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE);
+    await Promise.allSettled(chunk1Tasks);
+
+    // Wait briefly for the final chunk (with default 180s budget) spawned by /api/discord/debate-continue to finish all 4 turns
+    const waitDeadline = Date.now() + 8000;
+    while (Date.now() < waitDeadline) {
+      if (channelBanners.some((b) => b.includes('Debate Concluded'))) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+
+    assert.equal(postedRounds.length, 4, `Expected all 4 turns across chunks, got ${postedRounds.length}`);
+    assert.ok(postedRounds[0].includes('[Round 1/2]'));
+    assert.ok(postedRounds[1].includes('[Round 1/2]'));
+    assert.ok(postedRounds[2].includes('[Round 2/2]'));
+    assert.ok(postedRounds[3].includes('[Round 2/2]'));
+    assert.ok(channelBanners.some((b) => b.includes('Debate Concluded') && b.includes('4 turns')));
+
+    const activeLeft = await listActiveDebateSessions();
+    assert.equal(activeLeft.length, 0);
+
+    const logs = await listActivityLogs(20);
+    assert.ok(logs.some((l) => l.title.includes('Debate started')));
+    assert.ok(logs.some((l) => l.title.includes('Debate handoff')));
+    assert.ok(logs.some((l) => l.title.includes('Debate completed')));
+  } finally {
+    server.close();
+    await resetAppSettings();
+    await deleteCharacter(charA.id);
+    await deleteCharacter(charB.id);
+    await clearActivityLogs();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = origAppUrl;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    if (origThKey === undefined) delete process.env.TOKENHARBOR_API_KEY;
+    else process.env.TOKENHARBOR_API_KEY = origThKey;
+  }
+});
+

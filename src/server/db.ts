@@ -11,6 +11,7 @@ import type {
   Character,
   CharacterCreateInput,
   CharacterDraft,
+  DebateCheckpoint,
   DebateSessionState,
   FactCategory,
   MemoryFact,
@@ -34,6 +35,7 @@ interface LocalStoreData {
   activityLogs?: ActivityLogEntry[];
   settings?: AppSettings;
   debateSessions?: DebateSessionState[];
+  debateCheckpoints?: DebateCheckpoint[];
 }
 
 const DEFAULT_SEED_CHARACTERS: Character[] = [
@@ -123,6 +125,7 @@ function createInitialStore(): LocalStoreData {
     activityLogs: [],
     settings: { ...DEFAULT_APP_SETTINGS },
     debateSessions: [],
+    debateCheckpoints: [],
   };
 }
 
@@ -252,6 +255,7 @@ function readLocalStore(): LocalStoreData {
       activityLogs: parsed.activityLogs ?? [],
       settings: sanitizeAppSettings(parsed.settings, DEFAULT_APP_SETTINGS),
       debateSessions: parsed.debateSessions ?? [],
+      debateCheckpoints: parsed.debateCheckpoints ?? [],
     };
   } catch {
     if (!inMemoryStore) inMemoryStore = createInitialStore();
@@ -1357,12 +1361,32 @@ export async function resetAppSettings(): Promise<AppSettings> {
 // ---------------------------------------------------------------------------
 
 const DEBATE_SENTINEL_USER = '__harborcord_debate__';
-const STALE_DEBATE_MS = 10 * 60 * 1000;
+const DEBATE_CHECKPOINT_USER = '__harborcord_debate_ckpt__';
+const DEFAULT_STALE_DEBATE_MS = 120_000;
 
-function isSessionStale(session: DebateSessionState): boolean {
+async function getStaleDebateMs(overrideMs?: number): Promise<number> {
+  if (typeof overrideMs === 'number' && Number.isFinite(overrideMs) && overrideMs > 0) {
+    return overrideMs;
+  }
+  try {
+    const settings = await getAppSettings();
+    return Math.max(
+      DEFAULT_STALE_DEBATE_MS,
+      settings.aiTimeoutMs * 2 + settings.debateDelayMs + 45_000
+    );
+  } catch {
+    return DEFAULT_STALE_DEBATE_MS;
+  }
+}
+
+function getSessionSilenceMs(session: DebateSessionState): number {
   const updatedMs = Date.parse(session.updated_at || session.started_at);
-  if (!Number.isFinite(updatedMs)) return true;
-  return Date.now() - updatedMs > STALE_DEBATE_MS;
+  if (!Number.isFinite(updatedMs)) return Number.POSITIVE_INFINITY;
+  return Math.max(0, Date.now() - updatedMs);
+}
+
+function isSessionStale(session: DebateSessionState, staleMs = DEFAULT_STALE_DEBATE_MS): boolean {
+  return getSessionSilenceMs(session) > staleMs;
 }
 
 function parseDebateFromDraftRow(row: Record<string, unknown>): DebateSessionState | null {
@@ -1373,6 +1397,94 @@ function parseDebateFromDraftRow(row: Record<string, unknown>): DebateSessionSta
   } catch {
     return null;
   }
+}
+
+export async function saveDebateCheckpoint(checkpoint: DebateCheckpoint): Promise<void> {
+  const now = new Date().toISOString();
+  const payload: DebateCheckpoint = { ...checkpoint, updatedAt: now };
+
+  if (getStorageMode() === 'supabase') {
+    const sb = getSupabase();
+    const { data: existing } = await sb
+      .from('character_drafts')
+      .select('id')
+      .eq('user_id', DEBATE_CHECKPOINT_USER)
+      .eq('name', checkpoint.debateId)
+      .maybeSingle();
+
+    if (existing?.id) {
+      await sb
+        .from('character_drafts')
+        .update({
+          appearance: JSON.stringify(payload),
+          expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+        })
+        .eq('id', existing.id);
+    } else {
+      await sb.from('character_drafts').insert({
+        id: crypto.randomUUID(),
+        user_id: DEBATE_CHECKPOINT_USER,
+        username: 'checkpoint',
+        guild_id: checkpoint.guildId ?? null,
+        channel_id: checkpoint.channelId,
+        avatar_url: null,
+        name: checkpoint.debateId,
+        personality_traits: ['checkpoint'],
+        gender: 'Other',
+        appearance: JSON.stringify(payload),
+        created_at: now,
+        expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      });
+    }
+    return;
+  }
+
+  const store = readLocalStore();
+  const list = (store.debateCheckpoints ?? []).filter(
+    (c) => c.debateId !== checkpoint.debateId
+  );
+  store.debateCheckpoints = [payload, ...list].slice(0, 20);
+  writeLocalStore(store);
+}
+
+export async function getDebateCheckpoint(debateId: string): Promise<DebateCheckpoint | null> {
+  if (!debateId) return null;
+  if (getStorageMode() === 'supabase') {
+    const sb = getSupabase();
+    const { data } = await sb
+      .from('character_drafts')
+      .select('appearance')
+      .eq('user_id', DEBATE_CHECKPOINT_USER)
+      .eq('name', debateId)
+      .maybeSingle();
+    if (!data?.appearance) return null;
+    try {
+      return JSON.parse(String(data.appearance)) as DebateCheckpoint;
+    } catch {
+      return null;
+    }
+  }
+
+  const store = readLocalStore();
+  return (store.debateCheckpoints ?? []).find((c) => c.debateId === debateId) ?? null;
+}
+
+export async function deleteDebateCheckpoint(debateId: string): Promise<void> {
+  if (!debateId) return;
+  if (getStorageMode() === 'supabase') {
+    await getSupabase()
+      .from('character_drafts')
+      .delete()
+      .eq('user_id', DEBATE_CHECKPOINT_USER)
+      .eq('name', debateId);
+    return;
+  }
+
+  const store = readLocalStore();
+  store.debateCheckpoints = (store.debateCheckpoints ?? []).filter(
+    (c) => c.debateId !== debateId
+  );
+  writeLocalStore(store);
 }
 
 export async function startDebateSession(input: {
@@ -1396,6 +1508,7 @@ export async function startDebateSession(input: {
     halt_requested: false,
     halted_by: null,
     current_round: 1,
+    turns_completed: 0,
     total_rounds: input.totalRounds,
     started_at: now,
     updated_at: now,
@@ -1403,7 +1516,21 @@ export async function startDebateSession(input: {
 
   if (getStorageMode() === 'supabase') {
     const sb = getSupabase();
-    const { error } = await sb.from('debate_sessions').insert(session);
+    const { error } = await sb.from('debate_sessions').insert({
+      id: session.id,
+      scope_key: session.scope_key,
+      channel_id: session.channel_id,
+      character_a_name: session.character_a_name,
+      character_b_name: session.character_b_name,
+      topic: session.topic,
+      status: session.status,
+      halt_requested: session.halt_requested,
+      halted_by: session.halted_by,
+      current_round: session.current_round,
+      total_rounds: session.total_rounds,
+      started_at: session.started_at,
+      updated_at: session.updated_at,
+    });
     if (error) {
       await sb.from('character_drafts').insert({
         id: session.id,
@@ -1467,6 +1594,81 @@ async function saveUpdatedDebateSession(session: DebateSessionState): Promise<vo
   writeLocalStore(store);
 }
 
+async function reconcileStaleDebateSession(session: DebateSessionState): Promise<void> {
+  const now = new Date().toISOString();
+  const silenceSec = Math.round(getSessionSilenceMs(session) / 1000);
+  const runSec = Math.max(
+    0,
+    Math.round((Date.parse(session.updated_at || now) - Date.parse(session.started_at || now)) / 1000)
+  );
+  const updated: DebateSessionState = {
+    ...session,
+    status: 'halted',
+    halt_requested: false,
+    halted_by: 'Worker Timeout (no heartbeat)',
+    updated_at: now,
+  };
+
+  let transitioned = false;
+
+  if (getStorageMode() === 'supabase') {
+    const sb = getSupabase();
+    const { data, error } = await sb
+      .from('debate_sessions')
+      .update({
+        status: updated.status,
+        halted_by: updated.halted_by,
+        updated_at: updated.updated_at,
+      })
+      .eq('id', session.id)
+      .eq('status', 'running')
+      .select('id');
+
+    if (!error && data && data.length > 0) {
+      transitioned = true;
+    } else {
+      const { data: fallbackUpdated } = await sb
+        .from('character_drafts')
+        .update({
+          username: updated.status,
+          appearance: JSON.stringify(updated),
+        })
+        .eq('id', session.id)
+        .eq('user_id', DEBATE_SENTINEL_USER)
+        .eq('username', 'running')
+        .select('id');
+      transitioned = Boolean(fallbackUpdated && fallbackUpdated.length > 0);
+    }
+  } else {
+    const store = readLocalStore();
+    const target = (store.debateSessions ?? []).find(
+      (s) => s.id === session.id && s.status === 'running'
+    );
+    if (target) {
+      transitioned = true;
+      store.debateSessions = (store.debateSessions ?? []).map((s) =>
+        s.id === session.id ? updated : s
+      );
+      writeLocalStore(store);
+    }
+  }
+
+  if (transitioned) {
+    await deleteDebateCheckpoint(session.id).catch(() => {});
+    await appendActivityLog({
+      level: 'error',
+      source: 'system',
+      title: `Debate stalled at Round ${session.current_round}/${session.total_rounds} (${session.character_a_name} vs ${session.character_b_name})`,
+      detail:
+        `Worker stopped sending heartbeats for ${silenceSec}s after running ${runSec}s ` +
+        `(serverless execution limit reached or worker terminated mid-run). Session was automatically cleared.`,
+      channel_id: session.channel_id,
+      character_name: `${session.character_a_name} vs ${session.character_b_name}`,
+      latency_ms: runSec * 1000,
+    });
+  }
+}
+
 export async function getDebateSessionById(id: string): Promise<DebateSessionState | null> {
   if (!id) return null;
   if (getStorageMode() === 'supabase') {
@@ -1491,7 +1693,12 @@ export async function getDebateSessionById(id: string): Promise<DebateSessionSta
   return (store.debateSessions ?? []).find((s) => s.id === id) ?? null;
 }
 
-export async function listActiveDebateSessions(): Promise<DebateSessionState[]> {
+export async function listActiveDebateSessions(
+  staleMsOverride?: number
+): Promise<DebateSessionState[]> {
+  const staleMs = await getStaleDebateMs(staleMsOverride);
+  let candidates: DebateSessionState[] = [];
+
   if (getStorageMode() === 'supabase') {
     const sb = getSupabase();
     const { data, error } = await sb
@@ -1501,26 +1708,40 @@ export async function listActiveDebateSessions(): Promise<DebateSessionState[]> 
       .order('updated_at', { ascending: false })
       .limit(20);
     if (!error && data) {
-      return (data as DebateSessionState[]).filter((s) => !isSessionStale(s));
+      candidates = data as DebateSessionState[];
+    } else {
+      const { data: fallbackRows } = await sb
+        .from('character_drafts')
+        .select('appearance')
+        .eq('user_id', DEBATE_SENTINEL_USER)
+        .eq('username', 'running')
+        .order('created_at', { ascending: false })
+        .limit(20);
+
+      candidates = ((fallbackRows ?? []) as Array<Record<string, unknown>>)
+        .map(parseDebateFromDraftRow)
+        .filter((s): s is DebateSessionState => Boolean(s && s.status === 'running'));
     }
-
-    const { data: fallbackRows } = await sb
-      .from('character_drafts')
-      .select('appearance')
-      .eq('user_id', DEBATE_SENTINEL_USER)
-      .eq('username', 'running')
-      .order('created_at', { ascending: false })
-      .limit(20);
-
-    return ((fallbackRows ?? []) as Array<Record<string, unknown>>)
-      .map(parseDebateFromDraftRow)
-      .filter((s): s is DebateSessionState => Boolean(s && s.status === 'running' && !isSessionStale(s)));
+  } else {
+    const store = readLocalStore();
+    candidates = (store.debateSessions ?? []).filter((s) => s.status === 'running');
   }
 
-  const store = readLocalStore();
-  return (store.debateSessions ?? []).filter(
-    (s) => s.status === 'running' && !isSessionStale(s)
-  );
+  const active: DebateSessionState[] = [];
+  const stale: DebateSessionState[] = [];
+  for (const session of candidates) {
+    if (isSessionStale(session, staleMs)) {
+      stale.push(session);
+    } else {
+      active.push(session);
+    }
+  }
+
+  if (stale.length > 0) {
+    await Promise.all(stale.map((s) => reconcileStaleDebateSession(s).catch(() => {})));
+  }
+
+  return active;
 }
 
 export async function getActiveDebateSession(params: {
@@ -1539,13 +1760,16 @@ export async function getActiveDebateSession(params: {
 
 export async function updateDebateSessionRound(
   id: string,
-  currentRound: number
+  currentRound: number,
+  turnsCompleted?: number
 ): Promise<void> {
   const existing = await getDebateSessionById(id);
   if (!existing || existing.status !== 'running') return;
   await saveUpdatedDebateSession({
     ...existing,
     current_round: currentRound,
+    turns_completed:
+      typeof turnsCompleted === 'number' ? turnsCompleted : existing.turns_completed ?? 0,
     updated_at: new Date().toISOString(),
   });
 }

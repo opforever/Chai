@@ -1,10 +1,11 @@
+import crypto from 'node:crypto';
 import {
   DISCORD_INTERACTION_TYPE,
   DISCORD_MESSAGE_FLAG_EPHEMERAL,
   DISCORD_RESPONSE_TYPE,
 } from '../core/discordCrypto.js';
 import { ANSWER_LENGTH_LABELS, formatSpawnGreeting } from '../core/characterPrompt.js';
-import type { AnswerLength, Character, CharacterGender } from '../core/types.js';
+import type { AnswerLength, Character, CharacterGender, DebateTurn } from '../core/types.js';
 import {
   appendActivityLog,
   clearCharacterMemory,
@@ -12,15 +13,19 @@ import {
   createCharacterDraft,
   deleteCharacter,
   deleteCharacterDraft,
+  deleteDebateCheckpoint,
   findCharacterByName,
+  finishDebateSession,
   getActiveDebateSession,
   getAppSettings,
   getChannelWebhook,
   getCharacter,
   getCharacterDraft,
+  getDebateCheckpoint,
   getWebhookMessageCharacter,
   listCharacters,
   requestDebateHalt,
+  saveDebateCheckpoint,
   updateCharacter,
 } from './db.js';
 import {
@@ -485,9 +490,357 @@ async function runCharacterReplyInteraction(params: {
   };
 }
 
+const EPHEMERAL_CONTINUATION_SECRET = crypto.randomBytes(24).toString('hex');
+
+function getContinuationSecret(): string {
+  return (
+    (process.env.SESSION_SECRET || '').trim() ||
+    (process.env.GATEWAY_RELAY_SECRET || '').trim() ||
+    (process.env.DISCORD_PUBLIC_KEY || '').trim() ||
+    (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim() ||
+    EPHEMERAL_CONTINUATION_SECRET
+  );
+}
+
+export function signDebateContinuation(debateId: string, ts: number): string {
+  return crypto
+    .createHmac('sha256', getContinuationSecret())
+    .update(`${debateId}:${ts}`)
+    .digest('hex');
+}
+
+export function verifyDebateContinuation(debateId: string, ts: number, sig: string): boolean {
+  if (!debateId || !Number.isFinite(ts) || !sig) return false;
+  if (Math.abs(Date.now() - ts) > 10 * 60 * 1000) return false;
+  const expected = signDebateContinuation(debateId, ts);
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(sig, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+const DEFAULT_SERVERLESS_CHUNK_MS = 180_000;
+
+async function deliverDiscordDebateChunk(params: {
+  debateId?: string;
+  charA: Character;
+  charB: Character;
+  topic: string;
+  rounds: number;
+  scopeKey: string;
+  channelId: string;
+  guildId: string | null;
+  username: string;
+  appId?: string;
+  interactionToken?: string;
+  startedAtMs: number;
+  maxChunkDurationMs?: number;
+  resumeFrom?: {
+    nextRound: number;
+    nextSpeaker: 'A' | 'B';
+    priorTurns: DebateTurn[];
+    priorTotalTokens: number;
+    priorStartedAtMs: number;
+  } | null;
+  continueDispatcher?: (debateId: string) => Promise<void>;
+}): Promise<void> {
+  const {
+    charA,
+    charB,
+    topic,
+    rounds,
+    scopeKey,
+    channelId,
+    guildId,
+    username,
+    appId,
+    interactionToken,
+    startedAtMs,
+  } = params;
+  const botToken = process.env.DISCORD_BOT_TOKEN;
+  const debateId = params.debateId || crypto.randomUUID();
+  const isInitial = !params.resumeFrom;
+
+  try {
+    if (isInitial) {
+      await appendActivityLog({
+        level: 'info',
+        source: 'interaction',
+        title: `Debate started: ${charA.name} vs ${charB.name}`,
+        detail: `Topic: "${topic}" (${rounds} rounds) · Initiated by ${username}`,
+        channel_id: channelId,
+        character_name: `${charA.name} vs ${charB.name}`,
+      });
+
+      if (botToken && channelId !== 'dm') {
+        await sendChannelReplyMessage({
+          channelId,
+          content:
+            `🎙️ **Character Debate** — **${charA.name}** vs **${charB.name}**\n` +
+            `**Topic:** ${topic}\n` +
+            `*${rounds} round${rounds === 1 ? '' : 's'} · Started by ${username} · Use \`/halt\` to stop early*`,
+          botToken,
+        });
+        void triggerChannelTyping(channelId, botToken);
+      }
+    } else if (botToken && channelId !== 'dm') {
+      void triggerChannelTyping(channelId, botToken);
+    }
+
+    const effectiveChunkMs =
+      typeof params.maxChunkDurationMs === 'number'
+        ? params.maxChunkDurationMs
+        : channelId !== 'dm'
+          ? DEFAULT_SERVERLESS_CHUNK_MS
+          : 0;
+
+    const result = await runCharacterDebate({
+      debateId,
+      characterAId: charA.id,
+      characterBId: charB.id,
+      topic,
+      rounds,
+      scopeKey,
+      channelId: channelId === 'dm' ? null : channelId,
+      maxChunkDurationMs: effectiveChunkMs,
+      resumeFrom: params.resumeFrom ?? null,
+      onTurnReady: async (turn) => {
+        if (!botToken || channelId === 'dm') return;
+        const turnChar = turn.speaker === 'A' ? charA : charB;
+        const formatted = `*[Round ${turn.round}/${rounds}]*\n${turn.content}`;
+        const sent = await sendCharacterWebhookMessage({
+          channelId,
+          guildId,
+          characterId: turnChar.id,
+          username: turnChar.name,
+          avatarUrl: turnChar.avatar_url,
+          avatarVersion: turnChar.updated_at,
+          content: formatted,
+          botToken,
+        });
+        if (!sent) {
+          await sendChannelReplyMessage({
+            channelId,
+            content: `**${turnChar.name}** *[Round ${turn.round}/${rounds}]*:\n${turn.content}`,
+            botToken,
+          });
+        }
+        if (turn.round < rounds || turn.speaker === 'A') {
+          void triggerChannelTyping(channelId, botToken);
+        }
+      },
+    });
+
+    if (result.pausedForContinuation && result.nextRound && result.nextSpeaker) {
+      await saveDebateCheckpoint({
+        debateId: result.id,
+        characterAId: charA.id,
+        characterBId: charB.id,
+        topic,
+        totalRounds: rounds,
+        scopeKey,
+        channelId: channelId === 'dm' ? null : channelId,
+        guildId: guildId ?? undefined,
+        nextRound: result.nextRound,
+        nextSpeaker: result.nextSpeaker,
+        recentTurns: result.turns.slice(-24),
+        totalTokens: result.totalTokens,
+        turnsCompleted: result.turns.length,
+        startedAtMs,
+        updatedAt: new Date().toISOString(),
+      });
+
+      try {
+        if (params.continueDispatcher) {
+          await params.continueDispatcher(result.id);
+        } else {
+          const baseUrl = getPublicAppBaseUrl();
+          if (!baseUrl) {
+            throw new Error(
+              'Public APP_URL is not configured (set APP_URL in env or Web Settings) so the next worker chunk cannot be triggered.'
+            );
+          }
+          const ts = Date.now();
+          const sig = signDebateContinuation(result.id, ts);
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 12_000);
+          try {
+            const handoffRes = await fetch(`${baseUrl}/api/discord/debate-continue`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ debateId: result.id, ts, sig }),
+              signal: controller.signal,
+            });
+            if (!handoffRes.ok) {
+              const errText = await handoffRes.text().catch(() => '');
+              throw new Error(`HTTP ${handoffRes.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`);
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+
+        await appendActivityLog({
+          level: 'info',
+          source: 'system',
+          title: `Debate handoff (${charA.name} vs ${charB.name})`,
+          detail: `Paused cleanly at Round ${result.nextRound}/${rounds} (${result.turns.length} turns) and handed off to a fresh worker.`,
+          channel_id: channelId,
+          character_name: `${charA.name} vs ${charB.name}`,
+          latency_ms: Date.now() - startedAtMs,
+        });
+      } catch (handoffErr) {
+        const handoffMsg = (handoffErr as Error).message || 'Unknown handoff failure';
+        await finishDebateSession(
+          result.id,
+          'halted',
+          `Continuation handoff failed (${handoffMsg.slice(0, 80)})`
+        );
+        await deleteDebateCheckpoint(result.id).catch(() => {});
+        await appendActivityLog({
+          level: 'error',
+          source: 'system',
+          title: `Debate continuation failed (${charA.name} vs ${charB.name})`,
+          detail: `Stopped at Round ${result.nextRound}/${rounds} (${result.turns.length} turns): ${handoffMsg}`,
+          channel_id: channelId,
+          character_name: `${charA.name} vs ${charB.name}`,
+          latency_ms: Date.now() - startedAtMs,
+        });
+        if (botToken && channelId !== 'dm') {
+          await sendChannelReplyMessage({
+            channelId,
+            content:
+              `⚠️ **Debate Stopped at Round ${result.nextRound}/${rounds}** — **${charA.name}** vs **${charB.name}** reached the worker time budget and continuation handoff failed (${handoffMsg}).`,
+            botToken,
+          });
+        }
+      }
+      return;
+    }
+
+    await deleteDebateCheckpoint(result.id).catch(() => {});
+
+    if (botToken && channelId !== 'dm') {
+      const summaryBanner = result.halted
+        ? `🛑 **Debate Halted** — **${charA.name}** vs **${charB.name}** stopped by **${result.haltedBy || 'Moderator'}** (${result.turns.length} turn${result.turns.length === 1 ? '' : 's'} completed · ${result.totalLatencyMs}ms).`
+        : `🏁 **Debate Concluded** — **${charA.name}** vs **${charB.name}** (${result.turns.length} turns · ${result.totalLatencyMs}ms).`;
+      await sendChannelReplyMessage({
+        channelId,
+        content: summaryBanner,
+        botToken,
+      });
+      if (isInitial && appId && interactionToken) {
+        await deleteOriginalInteractionResponse({
+          applicationId: appId,
+          interactionToken,
+        });
+      }
+    } else if (isInitial && appId && interactionToken) {
+      const transcript = result.turns
+        .map((t) => `**${t.character_name} (R${t.round}):** ${t.content}`)
+        .join('\n\n');
+      await editOriginalInteractionResponse({
+        applicationId: appId,
+        interactionToken,
+        content: `🎙️ **${charA.name} vs ${charB.name}** — *${topic}*\n\n${transcript}`.slice(
+          0,
+          2000
+        ),
+      });
+    }
+
+    await appendActivityLog({
+      level: 'info',
+      source: 'interaction',
+      title: `Debate ${result.halted ? 'halted' : 'completed'}: ${charA.name} vs ${charB.name}`,
+      detail: `Topic: "${topic}" (${rounds} rounds, ${result.turns.length} turns)`,
+      channel_id: channelId,
+      character_name: `${charA.name} vs ${charB.name}`,
+      latency_ms: Date.now() - startedAtMs,
+    });
+  } catch (err) {
+    const msg = (err as Error).message || 'Unknown error';
+    await deleteDebateCheckpoint(debateId).catch(() => {});
+    await appendActivityLog({
+      level: 'error',
+      source: /tokenharbor|empty completion|aborted|429|timeout/i.test(msg)
+        ? 'tokenharbor'
+        : 'interaction',
+      title: `Debate failed (${charA.name} vs ${charB.name})`,
+      detail: msg,
+      channel_id: channelId,
+      character_name: `${charA.name} vs ${charB.name}`,
+      latency_ms: Date.now() - startedAtMs,
+    });
+    if (botToken && channelId !== 'dm') {
+      await sendChannelReplyMessage({
+        channelId,
+        content: `⚠️ **Debate Interrupted** — **${charA.name}** vs **${charB.name}** stopped due to an error: ${msg}`,
+        botToken,
+      });
+    } else if (isInitial && appId && interactionToken) {
+      await editOriginalInteractionResponse({
+        applicationId: appId,
+        interactionToken,
+        content: `Debate failed: ${msg}`,
+      });
+    }
+  }
+}
+
+export async function resumeDiscordDebateChunk(
+  debateId: string,
+  options?: {
+    maxChunkDurationMs?: number;
+    continueDispatcher?: (nextDebateId: string) => Promise<void>;
+  }
+): Promise<{ resumed: boolean; reason?: string }> {
+  const checkpoint = await getDebateCheckpoint(debateId);
+  if (!checkpoint) {
+    return { resumed: false, reason: 'Checkpoint not found.' };
+  }
+
+  const [charA, charB] = await Promise.all([
+    getCharacter(checkpoint.characterAId),
+    getCharacter(checkpoint.characterBId),
+  ]);
+  if (!charA || !charB) {
+    await finishDebateSession(debateId, 'halted', 'Character missing on resume');
+    await deleteDebateCheckpoint(debateId).catch(() => {});
+    return { resumed: false, reason: 'Debate characters no longer exist.' };
+  }
+
+  await deliverDiscordDebateChunk({
+    debateId: checkpoint.debateId,
+    charA,
+    charB,
+    topic: checkpoint.topic,
+    rounds: checkpoint.totalRounds,
+    scopeKey: checkpoint.scopeKey,
+    channelId: checkpoint.channelId ?? 'dm',
+    guildId: checkpoint.guildId ?? null,
+    username: 'Continuation Worker',
+    startedAtMs: checkpoint.startedAtMs,
+    maxChunkDurationMs: options?.maxChunkDurationMs,
+    continueDispatcher: options?.continueDispatcher,
+    resumeFrom: {
+      nextRound: checkpoint.nextRound,
+      nextSpeaker: checkpoint.nextSpeaker,
+      priorTurns: checkpoint.recentTurns,
+      priorTotalTokens: checkpoint.totalTokens,
+      priorStartedAtMs: checkpoint.startedAtMs,
+    },
+  });
+
+  return { resumed: true };
+}
+
 export async function handleDiscordInteraction(
   interaction: DiscordInteractionPayload,
-  options?: { scheduleBackground?: (task: Promise<void>) => void }
+  options?: {
+    scheduleBackground?: (task: Promise<void>) => void;
+    maxDebateChunkDurationMs?: number;
+    debateContinueDispatcher?: (debateId: string) => Promise<void>;
+  }
 ): Promise<Record<string, unknown>> {
   // 1. PING
   if (interaction.type === DISCORD_INTERACTION_TYPE.PING) {
@@ -715,115 +1068,21 @@ export async function handleDiscordInteraction(
       }
 
       if (options?.scheduleBackground) {
-        const task = (async () => {
-          const startedAt = Date.now();
-          try {
-            if (botToken && channelId !== 'dm') {
-              await sendChannelReplyMessage({
-                channelId,
-                content:
-                  `🎙️ **Character Debate** — **${charA.name}** vs **${charB.name}**\n` +
-                  `**Topic:** ${topic}\n` +
-                  `*${rounds} round${rounds === 1 ? '' : 's'} · Started by ${username} · Use \`/halt\` to stop early*`,
-                botToken,
-              });
-              void triggerChannelTyping(channelId, botToken);
-            }
-
-            const result = await runCharacterDebate({
-              characterAId: charA.id,
-              characterBId: charB.id,
-              topic,
-              rounds,
-              scopeKey,
-              channelId: channelId === 'dm' ? null : channelId,
-              onTurnReady: async (turn) => {
-                if (!botToken || channelId === 'dm') return;
-                const turnChar = turn.speaker === 'A' ? charA : charB;
-                const formatted = `*[Round ${turn.round}/${rounds}]*\n${turn.content}`;
-                const sent = await sendCharacterWebhookMessage({
-                  channelId,
-                  guildId,
-                  characterId: turnChar.id,
-                  username: turnChar.name,
-                  avatarUrl: turnChar.avatar_url,
-                  avatarVersion: turnChar.updated_at,
-                  content: formatted,
-                  botToken,
-                });
-                if (!sent) {
-                  await sendChannelReplyMessage({
-                    channelId,
-                    content: `**${turnChar.name}** *[Round ${turn.round}/${rounds}]*:\n${turn.content}`,
-                    botToken,
-                  });
-                }
-                if (turn.round < rounds || turn.speaker === 'A') {
-                  void triggerChannelTyping(channelId, botToken);
-                }
-              },
-            });
-
-            if (botToken && channelId !== 'dm') {
-              const summaryBanner = result.halted
-                ? `🛑 **Debate Halted** — **${charA.name}** vs **${charB.name}** stopped by **${result.haltedBy || 'Moderator'}** (${result.turns.length} turn${result.turns.length === 1 ? '' : 's'} completed · ${result.totalLatencyMs}ms).`
-                : `🏁 **Debate Concluded** — **${charA.name}** vs **${charB.name}** (${result.turns.length} turns · ${result.totalLatencyMs}ms).`;
-              await sendChannelReplyMessage({
-                channelId,
-                content: summaryBanner,
-                botToken,
-              });
-              if (appId) {
-                await deleteOriginalInteractionResponse({
-                  applicationId: appId,
-                  interactionToken: interaction.token,
-                });
-              }
-            } else if (appId) {
-              const transcript = result.turns
-                .map((t) => `**${t.character_name} (R${t.round}):** ${t.content}`)
-                .join('\n\n');
-              await editOriginalInteractionResponse({
-                applicationId: appId,
-                interactionToken: interaction.token,
-                content: `🎙️ **${charA.name} vs ${charB.name}** — *${topic}*\n\n${transcript}`.slice(
-                  0,
-                  2000
-                ),
-              });
-            }
-
-            await appendActivityLog({
-              level: 'info',
-              source: 'interaction',
-              title: `Debate: ${charA.name} vs ${charB.name}`,
-              detail: `Topic: "${topic}" (${rounds} rounds, ${result.turns.length} turns)`,
-              channel_id: channelId,
-              character_name: `${charA.name} vs ${charB.name}`,
-              latency_ms: Date.now() - startedAt,
-            });
-          } catch (err) {
-            const msg = (err as Error).message || 'Unknown error';
-            await appendActivityLog({
-              level: 'error',
-              source: /tokenharbor|empty completion|aborted|429|timeout/i.test(msg)
-                ? 'tokenharbor'
-                : 'interaction',
-              title: `Debate failed (${charA.name} vs ${charB.name})`,
-              detail: msg,
-              channel_id: channelId,
-              character_name: `${charA.name} vs ${charB.name}`,
-              latency_ms: Date.now() - startedAt,
-            });
-            if (appId) {
-              await editOriginalInteractionResponse({
-                applicationId: appId,
-                interactionToken: interaction.token,
-                content: `Debate failed: ${msg}`,
-              });
-            }
-          }
-        })();
+        const task = deliverDiscordDebateChunk({
+          charA,
+          charB,
+          topic,
+          rounds,
+          scopeKey,
+          channelId,
+          guildId,
+          username,
+          appId,
+          interactionToken: interaction.token,
+          startedAtMs: Date.now(),
+          maxChunkDurationMs: options.maxDebateChunkDurationMs,
+          continueDispatcher: options.debateContinueDispatcher,
+        });
 
         options.scheduleBackground(task);
         return {
