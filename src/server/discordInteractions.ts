@@ -198,7 +198,7 @@ function buildPage1Modal() {
             placeholder: 'Separated with commas (e.g.: kind, helpful, flirty)',
             required: true,
             min_length: 2,
-            max_length: 200,
+            max_length: 4000,
           },
         },
         {
@@ -227,7 +227,7 @@ function buildPage1Modal() {
             placeholder: "Describe the character's appearance",
             required: true,
             min_length: 4,
-            max_length: 500,
+            max_length: 4000,
           },
         },
       ],
@@ -252,7 +252,7 @@ function buildPage2Modal(draftId: string) {
             placeholder: 'Who is this character? (E.g.: He is the leader of the Soviet Union)',
             required: true,
             min_length: 5,
-            max_length: 1000,
+            max_length: 4000,
           },
         },
         {
@@ -290,8 +290,8 @@ function buildPage2Modal(draftId: string) {
 }
 
 function buildEditPage1Modal(char: Character) {
-  const traitsValue = char.personality_traits.join(', ').slice(0, 200);
-  const appearanceValue = char.appearance.trim().slice(0, 500);
+  const traitsValue = char.personality_traits.join(', ').slice(0, 4000);
+  const appearanceValue = char.appearance.trim().slice(0, 4000);
   const nameValue = char.name.trim().slice(0, 60);
 
   return {
@@ -337,7 +337,7 @@ function buildEditPage1Modal(char: Character) {
             ...(traitsValue.length >= 2 ? { value: traitsValue } : {}),
             required: true,
             min_length: 2,
-            max_length: 200,
+            max_length: 4000,
           },
         },
         {
@@ -366,7 +366,7 @@ function buildEditPage1Modal(char: Character) {
             ...(appearanceValue.length >= 4 ? { value: appearanceValue } : {}),
             required: true,
             min_length: 4,
-            max_length: 500,
+            max_length: 4000,
           },
         },
       ],
@@ -375,9 +375,9 @@ function buildEditPage1Modal(char: Character) {
 }
 
 function buildEditPage2Modal(draftId: string, char: Character) {
-  const backstoryValue = char.backstory.trim().slice(0, 1000);
-  const speakingStyleValue = (char.speaking_style || '').trim().slice(0, 200);
-  const instructionsValue = (char.custom_instructions || '').trim().slice(0, 400);
+  const backstoryValue = char.backstory.trim().slice(0, 4000);
+  const speakingStyleValue = (char.speaking_style || '').trim().slice(0, 4000);
+  const instructionsValue = (char.custom_instructions || '').trim().slice(0, 4000);
 
   return {
     type: DISCORD_RESPONSE_TYPE.MODAL,
@@ -395,7 +395,7 @@ function buildEditPage2Modal(draftId: string, char: Character) {
             ...(backstoryValue.length >= 5 ? { value: backstoryValue } : {}),
             required: true,
             min_length: 5,
-            max_length: 1000,
+            max_length: 4000,
           },
         },
         {
@@ -408,7 +408,7 @@ function buildEditPage2Modal(draftId: string, char: Character) {
             placeholder: 'How do they talk? Tone, cadence, quirks...',
             ...(speakingStyleValue ? { value: speakingStyleValue } : {}),
             required: false,
-            max_length: 200,
+            max_length: 4000,
           },
         },
         {
@@ -421,7 +421,7 @@ function buildEditPage2Modal(draftId: string, char: Character) {
             placeholder: 'Extra behavior rules or persona reminders...',
             ...(instructionsValue ? { value: instructionsValue } : {}),
             required: false,
-            max_length: 400,
+            max_length: 4000,
           },
         },
         {

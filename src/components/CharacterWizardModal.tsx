@@ -384,7 +384,6 @@ export function CharacterWizardModal({
                   value={traits}
                   onChange={(e) => setTraits(e.target.value)}
                   placeholder="Separated with commas (e.g.: kind, helpful, flirty)"
-                  maxLength={1000}
                   className="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
                 />
               </div>
@@ -419,11 +418,10 @@ export function CharacterWizardModal({
                 </label>
                 <textarea
                   id="char-appearance-input"
-                  rows={3}
+                  rows={4}
                   value={appearance}
                   onChange={(e) => setAppearance(e.target.value)}
                   placeholder="Describe the character's appearance"
-                  maxLength={4000}
                   className="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500 resize-none"
                 />
               </div>
@@ -470,15 +468,14 @@ export function CharacterWizardModal({
                   htmlFor="char-backstory-input"
                   className="block text-xs font-medium text-slate-300 mb-1.5"
                 >
-                  Short backstory <span className="text-red-400">*</span>
+                  Backstory &amp; Lore <span className="text-red-400">*</span>
                 </label>
                 <textarea
                   id="char-backstory-input"
-                  rows={5}
+                  rows={6}
                   value={backstory}
                   onChange={(e) => setBackstory(e.target.value)}
-                  placeholder="Who is this character? (E.g.: He is the leader of the Soviet Union)"
-                  maxLength={8000}
+                  placeholder="Who is this character? Any history, detailed lore, world-building, or backstory..."
                   className="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
                 />
               </div>
@@ -588,7 +585,6 @@ export function CharacterWizardModal({
                   value={speakingStyle}
                   onChange={(e) => setSpeakingStyle(e.target.value)}
                   placeholder="E.g.: Dry humor, short sentences, archaic vocabulary"
-                  maxLength={1000}
                   className="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
                 />
               </div>
@@ -602,11 +598,10 @@ export function CharacterWizardModal({
                 </label>
                 <textarea
                   id="char-dialogue-input"
-                  rows={3}
+                  rows={4}
                   value={exampleDialogue}
                   onChange={(e) => setExampleDialogue(e.target.value)}
                   placeholder={'User: How goes it?\nCharacter: Quiet enough to hear the relay hum.'}
-                  maxLength={4000}
                   className="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
                 />
               </div>
@@ -620,11 +615,10 @@ export function CharacterWizardModal({
                 </label>
                 <textarea
                   id="char-rules-input"
-                  rows={3}
+                  rows={4}
                   value={customInstructions}
                   onChange={(e) => setCustomInstructions(e.target.value)}
                   placeholder="Special behavioral rules, lore boundaries, or catchphrases"
-                  maxLength={4000}
                   className="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
                 />
               </div>

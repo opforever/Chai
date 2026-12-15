@@ -1664,4 +1664,79 @@ test('Discord gateway replies cleanly under the character persona webhook with n
   }
 });
 
+test('Web API creates and updates characters with unlimited traits, backstory, and appearance with zero truncation', async () => {
+  const http = await import('node:http');
+  const { createApiApp } = await import('./app');
+  const { issueSessionToken } = await import('./auth');
+  const { deleteCharacter, getCharacter } = await import('./db');
+
+  const origFetch = globalThis.fetch;
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const { token } = issueSessionToken();
+
+  const massiveBackstory = 'Chapter '.repeat(500) + 'A deeply expansive epic backstory with no limits.';
+  const massiveAppearance = 'Details '.repeat(300) + 'Rich intricate appearance description with no limits.';
+  const lotsOfTraits = Array.from({ length: 30 }, (_, i) => `trait-${i + 1}`);
+  const longInstructions = 'Rule '.repeat(200) + 'Extensive custom behavior instructions.';
+
+  let charId = '';
+  try {
+    const createRes = await origFetch(`${baseUrl}/api/characters`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'UnlimitedLoreHero',
+        personality_traits: lotsOfTraits,
+        gender: 'Non-binary',
+        appearance: massiveAppearance,
+        backstory: massiveBackstory,
+        speaking_style: 'Eloquent and detailed.',
+        example_dialogue: 'User: Tell me everything.\nHero: ' + 'Everything '.repeat(50),
+        custom_instructions: longInstructions,
+        answer_length: 'very_long',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createJson = (await createRes.json()) as { character: { id: string } };
+    charId = createJson.character.id;
+
+    const fetched = await getCharacter(charId);
+    assert.ok(fetched);
+    // Verify 100% of traits, backstory, appearance, and instructions are preserved without truncation
+    assert.equal(fetched.personality_traits.length, 30);
+    assert.equal(fetched.appearance, massiveAppearance);
+    assert.equal(fetched.backstory, massiveBackstory);
+    assert.equal(fetched.custom_instructions, longInstructions);
+
+    // Verify PATCH also updates without truncating
+    const updatedBackstory = massiveBackstory + ' And the story continues even further without any text limit.';
+    const patchRes = await origFetch(`${baseUrl}/api/characters/${charId}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        backstory: updatedBackstory,
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+
+    const refetched = await getCharacter(charId);
+    assert.equal(refetched?.backstory, updatedBackstory);
+  } finally {
+    server.close();
+    if (charId) await deleteCharacter(charId);
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+  }
+});
+
+
 

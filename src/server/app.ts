@@ -150,7 +150,7 @@ export function createApiApp() {
 
   app.use(
     express.json({
-      limit: '2mb',
+      limit: '10mb',
       verify: (req, _res, buf) => {
         (req as RawBodyRequest).rawBody = buf;
       },
@@ -401,8 +401,7 @@ export function createApiApp() {
 
       const personality_traits = traitsRaw
         .map((t) => t.trim())
-        .filter(Boolean)
-        .slice(0, 12);
+        .filter(Boolean);
 
       if (personality_traits.length === 0) {
         res.status(400).json({
@@ -454,21 +453,21 @@ export function createApiApp() {
         avatar_url: safeAvatarUrl(body.avatar_url),
         personality_traits,
         gender,
-        appearance: appearance.slice(0, 500),
-        backstory: backstory.slice(0, 1200),
+        appearance,
+        backstory,
         answer_length,
         nsfw_enabled: Boolean(body.nsfw_enabled),
         speaking_style:
           typeof body.speaking_style === 'string'
-            ? body.speaking_style.slice(0, 400)
+            ? body.speaking_style.trim()
             : '',
         example_dialogue:
           typeof body.example_dialogue === 'string'
-            ? body.example_dialogue.slice(0, 600)
+            ? body.example_dialogue.trim()
             : '',
         custom_instructions:
           typeof body.custom_instructions === 'string'
-            ? body.custom_instructions.slice(0, 600)
+            ? body.custom_instructions.trim()
             : '',
         discord_role_id: discordRoleId,
       });
@@ -513,16 +512,16 @@ export function createApiApp() {
           : typeof body.personality_traits === 'string'
             ? body.personality_traits.split(',')
             : [];
-        patch.personality_traits = traitsRaw.map((t) => t.trim()).filter(Boolean).slice(0, 12);
+        patch.personality_traits = traitsRaw.map((t) => t.trim()).filter(Boolean);
       }
       if (VALID_GENDERS.has(body.gender as CharacterGender)) {
         patch.gender = body.gender;
       }
       if (typeof body.appearance === 'string' && body.appearance.trim()) {
-        patch.appearance = body.appearance.trim().slice(0, 500);
+        patch.appearance = body.appearance.trim();
       }
       if (typeof body.backstory === 'string' && body.backstory.trim()) {
-        patch.backstory = body.backstory.trim().slice(0, 1200);
+        patch.backstory = body.backstory.trim();
       }
       if (VALID_LENGTHS.has(body.answer_length as AnswerLength)) {
         patch.answer_length = body.answer_length;
@@ -531,13 +530,13 @@ export function createApiApp() {
         patch.nsfw_enabled = body.nsfw_enabled;
       }
       if (typeof body.speaking_style === 'string') {
-        patch.speaking_style = body.speaking_style.slice(0, 400);
+        patch.speaking_style = body.speaking_style.trim();
       }
       if (typeof body.example_dialogue === 'string') {
-        patch.example_dialogue = body.example_dialogue.slice(0, 600);
+        patch.example_dialogue = body.example_dialogue.trim();
       }
       if (typeof body.custom_instructions === 'string') {
-        patch.custom_instructions = body.custom_instructions.slice(0, 600);
+        patch.custom_instructions = body.custom_instructions.trim();
       }
 
       const nextGuildId =

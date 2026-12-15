@@ -105,7 +105,7 @@ export function CharacterInspectModal({
           </div>
 
           <div className="space-y-1.5">
-            <h3 className="text-xs font-semibold text-slate-400">Short Backstory</h3>
+            <h3 className="text-xs font-semibold text-slate-400">Backstory &amp; Lore</h3>
             <p className="text-slate-200 whitespace-pre-wrap leading-relaxed">
               {character.backstory}
             </p>
