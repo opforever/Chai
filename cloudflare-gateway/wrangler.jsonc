@@ -3,6 +3,7 @@
   "name": "harborcord-gateway",
   "main": "src/index.ts",
   "compatibility_date": "2025-02-14",
+  "keep_vars": true,
   "durable_objects": {
     "bindings": [
       {
