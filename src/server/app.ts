@@ -45,8 +45,17 @@ import {
   deleteDiscordRole,
   ensureMentionableCharacterRole,
   listBotGuilds,
+  listGuildTextChannels,
   registerSlashCommands,
+  sendChannelReplyMessage,
+  sendCharacterWebhookMessage,
 } from './discordRest.js';
+import {
+  clampDebateRounds,
+  recordDebateInMemory,
+  runCharacterDebate,
+  runDebateTurn,
+} from './debateService.js';
 import { getGatewayStatus } from './gatewayState.js';
 import {
   chatWithCharacter,
@@ -253,6 +262,24 @@ export function createApiApp() {
       (envGuild && guilds.some((g) => g.id === envGuild) ? envGuild : null) ??
       (guilds.length === 1 ? guilds[0].id : envGuild || null);
     res.json({ configured: true, guilds, defaultGuildId });
+  });
+
+  app.get('/api/discord/channels', requireWebAdminAuth, async (req: Request, res: Response) => {
+    const botToken = process.env.DISCORD_BOT_TOKEN;
+    if (!botToken) {
+      res.json({ configured: false, channels: [] });
+      return;
+    }
+    const requestedGuild =
+      typeof req.query.guildId === 'string' && req.query.guildId.trim()
+        ? req.query.guildId.trim()
+        : await resolveDefaultDiscordGuildId(botToken);
+    if (!requestedGuild) {
+      res.json({ configured: true, channels: [] });
+      return;
+    }
+    const channels = await listGuildTextChannels(requestedGuild, botToken);
+    res.json({ configured: true, guildId: requestedGuild, channels });
   });
 
   // Characters CRUD (protected)
@@ -686,6 +713,243 @@ export function createApiApp() {
       const msg = (err as Error).message;
       const status = /TOKENHARBOR_API_KEY/i.test(msg) ? 503 : 500;
       res.status(status).json({ error: msg });
+    }
+  });
+
+  // Character Debate Arena (Web Studio + Optional Discord Channel Broadcast)
+  app.post('/api/debate', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const characterAId = typeof body.characterAId === 'string' ? body.characterAId : '';
+      const characterBId = typeof body.characterBId === 'string' ? body.characterBId : '';
+      const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+      const rounds = clampDebateRounds(body.rounds);
+      const stanceA = typeof body.stanceA === 'string' ? body.stanceA.trim() : undefined;
+      const stanceB = typeof body.stanceB === 'string' ? body.stanceB.trim() : undefined;
+      const discordChannelId =
+        typeof body.discordChannelId === 'string' && body.discordChannelId.trim()
+          ? body.discordChannelId.trim()
+          : null;
+      const scopeKey =
+        typeof body.scopeKey === 'string' && body.scopeKey.trim()
+          ? body.scopeKey.trim()
+          : discordChannelId
+            ? `channel:${discordChannelId}`
+            : 'sim:debate';
+
+      if (!characterAId || !characterBId || !topic) {
+        res.status(400).json({ error: 'characterAId, characterBId, and topic are required.' });
+        return;
+      }
+
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      if (discordChannelId && botToken) {
+        const [charA, charB] = await Promise.all([
+          getCharacter(characterAId),
+          getCharacter(characterBId),
+        ]);
+        if (charA && charB) {
+          await sendChannelReplyMessage({
+            channelId: discordChannelId,
+            content:
+              `🎙️ **Character Debate** — **${charA.name}** vs **${charB.name}**\n` +
+              `**Topic:** ${topic}\n*${rounds} round${rounds === 1 ? '' : 's'} · Launched from Studio*`,
+            botToken,
+          });
+        }
+      }
+
+      const result = await runCharacterDebate({
+        characterAId,
+        characterBId,
+        topic,
+        rounds,
+        scopeKey,
+        stanceA,
+        stanceB,
+        onTurnReady: async (turn) => {
+          if (!discordChannelId || !botToken) return;
+          const turnChar = await getCharacter(turn.character_id);
+          if (!turnChar) return;
+          await sendCharacterWebhookMessage({
+            channelId: discordChannelId,
+            guildId: turnChar.guild_id,
+            characterId: turnChar.id,
+            username: turnChar.name,
+            avatarUrl: turnChar.avatar_url,
+            avatarVersion: turnChar.updated_at,
+            content: `*[Round ${turn.round}/${rounds}]*\n${turn.content}`,
+            botToken,
+          });
+        },
+      });
+
+      if (discordChannelId && botToken) {
+        await sendChannelReplyMessage({
+          channelId: discordChannelId,
+          content: `🏁 **Debate Concluded** — **${result.characterA.name}** vs **${result.characterB.name}** (${result.turns.length} turns · ${result.totalLatencyMs}ms).`,
+          botToken,
+        });
+      }
+
+      res.json(result);
+    } catch (err) {
+      const msg = (err as Error).message;
+      const status = /TOKENHARBOR_API_KEY/i.test(msg)
+        ? 503
+        : /not found|different|least 3/i.test(msg)
+          ? 400
+          : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/debate/turn', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const characterAId = typeof body.characterAId === 'string' ? body.characterAId : '';
+      const characterBId = typeof body.characterBId === 'string' ? body.characterBId : '';
+      const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+      const totalRounds = clampDebateRounds(body.totalRounds);
+      const round = Math.max(1, Math.min(totalRounds, Number(body.round) || 1));
+      const speaker = body.speaker === 'B' ? 'B' : 'A';
+      const transcript = Array.isArray(body.transcript) ? body.transcript : [];
+      const stanceA = typeof body.stanceA === 'string' ? body.stanceA.trim() : undefined;
+      const stanceB = typeof body.stanceB === 'string' ? body.stanceB.trim() : undefined;
+      const discordChannelId =
+        typeof body.discordChannelId === 'string' && body.discordChannelId.trim()
+          ? body.discordChannelId.trim()
+          : null;
+      const announceOpener = Boolean(body.announceOpener);
+      const scopeKey =
+        typeof body.scopeKey === 'string' && body.scopeKey.trim()
+          ? body.scopeKey.trim()
+          : discordChannelId
+            ? `channel:${discordChannelId}`
+            : 'sim:debate';
+
+      if (!characterAId || !characterBId || topic.length < 3) {
+        res.status(400).json({ error: 'Valid characterAId, characterBId, and topic are required.' });
+        return;
+      }
+      if (characterAId === characterBId) {
+        res.status(400).json({ error: 'Select two different characters.' });
+        return;
+      }
+
+      const [characterA, characterB] = await Promise.all([
+        getCharacter(characterAId),
+        getCharacter(characterBId),
+      ]);
+      if (!characterA || !characterB) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      if (announceOpener && discordChannelId && botToken) {
+        await sendChannelReplyMessage({
+          channelId: discordChannelId,
+          content:
+            `🎙️ **Character Debate** — **${characterA.name}** vs **${characterB.name}**\n` +
+            `**Topic:** ${topic}\n*${totalRounds} round${totalRounds === 1 ? '' : 's'} · Launched from Studio*`,
+          botToken,
+        });
+      }
+
+      const turn = await runDebateTurn({
+        characterA,
+        characterB,
+        topic,
+        round,
+        totalRounds,
+        speaker,
+        transcript,
+        scopeKey,
+        stanceA,
+        stanceB,
+      });
+
+      if (discordChannelId && botToken) {
+        const turnChar = speaker === 'A' ? characterA : characterB;
+        await sendCharacterWebhookMessage({
+          channelId: discordChannelId,
+          guildId: turnChar.guild_id,
+          characterId: turnChar.id,
+          username: turnChar.name,
+          avatarUrl: turnChar.avatar_url,
+          avatarVersion: turnChar.updated_at,
+          content: `*[Round ${turn.round}/${totalRounds}]*\n${turn.content}`,
+          botToken,
+        });
+      }
+
+      res.json({ turn });
+    } catch (err) {
+      const msg = (err as Error).message;
+      const status = /TOKENHARBOR_API_KEY/i.test(msg) ? 503 : 500;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.post('/api/debate/finalize', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const characterAId = typeof body.characterAId === 'string' ? body.characterAId : '';
+      const characterBId = typeof body.characterBId === 'string' ? body.characterBId : '';
+      const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+      const turns = Array.isArray(body.turns) ? body.turns : [];
+      const totalLatencyMs = Number(body.totalLatencyMs || 0);
+      const discordChannelId =
+        typeof body.discordChannelId === 'string' && body.discordChannelId.trim()
+          ? body.discordChannelId.trim()
+          : null;
+      const scopeKey =
+        typeof body.scopeKey === 'string' && body.scopeKey.trim()
+          ? body.scopeKey.trim()
+          : discordChannelId
+            ? `channel:${discordChannelId}`
+            : 'sim:debate';
+
+      const [characterA, characterB] = await Promise.all([
+        getCharacter(characterAId),
+        getCharacter(characterBId),
+      ]);
+      if (!characterA || !characterB) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+
+      await recordDebateInMemory({
+        characterA,
+        characterB,
+        topic,
+        turns,
+        scopeKey,
+      });
+
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      if (discordChannelId && botToken) {
+        await sendChannelReplyMessage({
+          channelId: discordChannelId,
+          content: `🏁 **Debate Concluded** — **${characterA.name}** vs **${characterB.name}** (${turns.length} turns · ${totalLatencyMs}ms).`,
+          botToken,
+        });
+      }
+
+      await appendActivityLog({
+        level: 'info',
+        source: discordChannelId ? 'webhook' : 'system',
+        title: `Debate: ${characterA.name} vs ${characterB.name}`,
+        detail: `Topic: "${topic}" (${turns.length} turns)`,
+        channel_id: discordChannelId,
+        character_name: `${characterA.name} vs ${characterB.name}`,
+        latency_ms: totalLatencyMs || null,
+      });
+
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
     }
   });
 

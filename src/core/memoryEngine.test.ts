@@ -81,6 +81,19 @@ test('compactSummaryFallback strictly enforces maxSummaryTokens', () => {
   assert.ok(summary.length > 0);
 });
 
+test('compactSummaryFallback preserves sentences from prose existingSummary instead of dropping it whole', () => {
+  const proseSummary =
+    'Oldest irrelevant intro sentence from the very beginning. ' +
+    'Another very old filler sentence to drop first. ' +
+    'Seraphina warned about the storm approaching from Sector 7. ' +
+    'Kaelen shared the encrypted relay key at the orbital dockyard.';
+  const evicted = [makeMsg(1, 'husSON: Let us launch the probe at dawn.')];
+  const summary = compactSummaryFallback(proseSummary, evicted, 50);
+  assert.ok(estimateTokens(summary) <= 50);
+  assert.match(summary, /probe at dawn/);
+  assert.match(summary, /orbital dockyard|encrypted relay key|Sector 7/);
+});
+
 test('selectRelevantFacts prioritizes overlapping query keywords and respects token cap', () => {
   const facts: MemoryFact[] = [
     makeFact(1, 'User loves spicy ramen and late night coding', 6),

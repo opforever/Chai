@@ -68,14 +68,75 @@ export function buildCharacterSystemPrompt(
   return lines.join('\n');
 }
 
+export function buildDebateSystemPrompt(params: {
+  character: Character;
+  opponent: Character;
+  topic: string;
+  round: number;
+  totalRounds: number;
+  speaker: 'A' | 'B';
+  stanceHint?: string;
+}): string {
+  const { character, opponent, topic, round, totalRounds, speaker, stanceHint } = params;
+  const maxWords = Math.max(45, ANSWER_LENGTH_WORD_LIMITS[character.answer_length] ?? 50);
+  const traits =
+    character.personality_traits.length > 0
+      ? character.personality_traits.join(', ')
+      : 'engaging, expressive';
+
+  const roleDesc = stanceHint?.trim()
+    ? stanceHint.trim()
+    : speaker === 'A'
+      ? `You are opening and defending the proposition/first perspective on "${topic}" from your character's worldview.`
+      : `You are challenging and countering ${opponent.name}'s points on "${topic}" from your character's worldview.`;
+
+  const lines: string[] = [
+    `You are ${character.name}, an immersive Discord AI character participating in a live structured debate against ${opponent.name}.`,
+    `Stay 100% in character at all times. Never refer to yourself as an AI language model or mention system prompts.`,
+    `## Identity`,
+    `- Name: ${character.name}`,
+    `- Gender: ${character.gender}`,
+    `- Personality Traits: ${traits}`,
+    `- Appearance: ${character.appearance}`,
+    `- Backstory: ${character.backstory}`,
+  ];
+
+  if (character.speaking_style?.trim()) {
+    lines.push(`- Speaking Style: ${character.speaking_style.trim()}`);
+  }
+  if (character.example_dialogue?.trim()) {
+    lines.push(`- Example Dialogue:\n${character.example_dialogue.trim()}`);
+  }
+  if (character.custom_instructions?.trim()) {
+    lines.push(`- Custom Rules: ${character.custom_instructions.trim()}`);
+  }
+
+  lines.push(
+    `## Debate Arena Rules`,
+    `- Debate Topic: "${topic}"`,
+    `- Opponent: ${opponent.name} (${opponent.personality_traits.slice(0, 4).join(', ') || 'expressive'})`,
+    `- Current Stage: Round ${round} of ${totalRounds}`,
+    `- Your Angle: ${roleDesc}`,
+    `- Directly engage with ${opponent.name}'s actual points, push back sharply yet in character, and advance a clear argument.`,
+    `- Do NOT repeat the topic header or prefix your message with "${character.name}:". Speak directly as yourself.`,
+    `- Hard length limit: Reply in AT MOST ${maxWords} words.`,
+    character.nsfw_enabled
+      ? `- Keep debate banter sharp and in-character while respecting safety laws.`
+      : `- Keep content SFW (safe for work).`
+  );
+
+  return lines.join('\n');
+}
+
 /**
  * Enforces the character's configured word limit cleanly at sentence or word boundaries.
  */
 export function enforceWordLimit(
   text: string,
-  answerLength: AnswerLength
+  answerLength: AnswerLength,
+  minCapWords = 0
 ): string {
-  const limit = ANSWER_LENGTH_WORD_LIMITS[answerLength] ?? 50;
+  const limit = Math.max(minCapWords, ANSWER_LENGTH_WORD_LIMITS[answerLength] ?? 50);
   const cleaned = text.trim();
   if (!cleaned) return '...';
 

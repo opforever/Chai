@@ -137,13 +137,21 @@ export function compactSummaryFallback(
     return `${m.author_name}: ${snippet}`;
   });
 
-  const combined = [existingSummary.trim(), ...newLines].filter(Boolean).join(' | ');
+  const existingClean = existingSummary.trim();
+  const combined = [existingClean, ...newLines].filter(Boolean).join(' | ');
   if (estimateTokens(combined) <= maxSummaryTokens) {
     return combined;
   }
 
-  // Keep the most recent portion while preserving earliest anchor sentence if possible
-  const segments = combined.split(' | ').filter(Boolean);
+  // Split existing prose summaries by sentence/pipe boundaries so prior memory is never dropped all at once
+  const existingSegments = existingClean
+    ? existingClean
+        .split(/\s*\|\s*|(?<=[.!?])\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+
+  const segments = [...existingSegments, ...newLines];
   const kept: string[] = [];
   for (let i = segments.length - 1; i >= 0; i--) {
     const candidate = [segments[i], ...kept].join(' | ');

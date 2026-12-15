@@ -755,14 +755,16 @@ export async function listAllScopeMessages(
 }
 
 export async function appendMemoryMessage(
-  msg: Omit<MemoryMessage, 'id' | 'token_count' | 'is_archived' | 'created_at'>
+  msg: Omit<MemoryMessage, 'id' | 'token_count' | 'is_archived' | 'created_at'> & {
+    created_at?: string;
+  }
 ): Promise<MemoryMessage> {
   const row: MemoryMessage = {
     ...msg,
     id: crypto.randomUUID(),
     token_count: estimateTokens(msg.content),
     is_archived: false,
-    created_at: new Date().toISOString(),
+    created_at: msg.created_at ?? new Date().toISOString(),
   };
 
   if (getStorageMode() === 'supabase') {
@@ -783,6 +785,23 @@ export async function appendMemoryMessage(
   }
   writeLocalStore(store);
   return row;
+}
+
+export async function hasProcessedDiscordMessage(
+  discordMessageId: string
+): Promise<boolean> {
+  if (!discordMessageId) return false;
+  if (getStorageMode() === 'supabase') {
+    const { data, error } = await getSupabase()
+      .from('memory_messages')
+      .select('id')
+      .eq('discord_message_id', discordMessageId)
+      .limit(1);
+    if (error) return false;
+    return Array.isArray(data) && data.length > 0;
+  }
+  const store = readLocalStore();
+  return store.memoryMessages.some((m) => m.discord_message_id === discordMessageId);
 }
 
 const MAX_ARCHIVED_MESSAGES_PER_SCOPE = 30;

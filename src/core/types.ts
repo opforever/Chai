@@ -174,3 +174,26 @@ export interface ActivityLogEntry {
   latency_ms: number | null;
   created_at: string;
 }
+
+export interface DebateTurn {
+  round: number;
+  speaker: 'A' | 'B';
+  character_id: string;
+  character_name: string;
+  avatar_url: string | null;
+  content: string;
+  latency_ms: number;
+  total_tokens: number;
+  created_at: string;
+}
+
+export interface DebateResult {
+  id: string;
+  topic: string;
+  rounds: number;
+  characterA: Character;
+  characterB: Character;
+  turns: DebateTurn[];
+  totalLatencyMs: number;
+  totalTokens: number;
+}

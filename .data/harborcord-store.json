@@ -86,9 +86,27 @@
       "guild_id": "guild-summon-1",
       "webhook_id": "wh-1",
       "webhook_token": "wh-tok-1",
-      "active_character_id": "297d1e53-fa49-484c-82ba-6b334fcae180",
+      "active_character_id": "9e7deaa7-2c1f-4b63-861c-aa63f18c8aee",
       "created_at": "2026-12-15T10:33:58.810Z",
-      "updated_at": "2026-12-15T11:00:16.237Z"
+      "updated_at": "2026-12-15T12:54:03.411Z"
+    },
+    {
+      "channel_id": "ch-noise-1",
+      "guild_id": "g-noise-1",
+      "webhook_id": "wh-n1",
+      "webhook_token": "tok-n1",
+      "active_character_id": "ed4542cf-6c61-4847-a40f-58c7c8d172af",
+      "created_at": "2026-12-15T12:53:42.903Z",
+      "updated_at": "2026-12-15T12:54:04.500Z"
+    },
+    {
+      "channel_id": "ch-debate-1",
+      "guild_id": "g-debate-1",
+      "webhook_id": "wh-deb-1",
+      "webhook_token": "tok-deb-1",
+      "active_character_id": "677cf10d-0fff-46b6-a33f-9b716b03345a",
+      "created_at": "2026-12-15T12:53:42.913Z",
+      "updated_at": "2026-12-15T12:54:04.510Z"
     }
   ],
   "webhookMessages": [],

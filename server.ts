@@ -31,7 +31,11 @@ async function bootstrap() {
     console.log(`[HarborCord] Server listening on http://0.0.0.0:${port}`);
   });
 
-  if (process.env.DISCORD_BOT_TOKEN) {
+  if (
+    process.env.DISCORD_BOT_TOKEN &&
+    !process.env.CLOUDFLARE_GATEWAY_URL &&
+    process.env.DISABLE_LOCAL_GATEWAY !== 'true'
+  ) {
     void startDiscordGateway();
   }
 }

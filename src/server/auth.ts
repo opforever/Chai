@@ -50,7 +50,12 @@ export function verifyWebAdminPassword(password: string): boolean {
   if (!password) return false;
   const configuredHash = (process.env.WEB_ADMIN_PASSWORD_HASH || '').trim();
   const targetHash = configuredHash || DEFAULT_ADMIN_SCRYPT_HASH;
-  return verifyPassword(password, targetHash);
+  if (targetHash.startsWith('scrypt$')) {
+    return verifyPassword(password, targetHash);
+  }
+  const providedDigest = crypto.createHash('sha256').update(password).digest();
+  const expectedDigest = crypto.createHash('sha256').update(targetHash).digest();
+  return crypto.timingSafeEqual(providedDigest, expectedDigest);
 }
 
 export function issueSessionToken(): { token: string; expiresAt: number } {

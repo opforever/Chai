@@ -5,6 +5,7 @@ import {
   issueSessionToken,
   verifyPassword,
   verifySessionToken,
+  verifyWebAdminPassword,
 } from './auth.js';
 import { normalizeSupabaseUrl } from './db.js';
 
@@ -13,6 +14,25 @@ test('hashPassword and verifyPassword use salted scrypt and reject wrong passwor
   assert.ok(hash.startsWith('scrypt$'));
   assert.equal(verifyPassword('sample-admin-pass-123!', hash), true);
   assert.equal(verifyPassword('wrong-password', hash), false);
+});
+
+test('verifyWebAdminPassword handles scrypt hashes and plain configured strings safely', () => {
+  const orig = process.env.WEB_ADMIN_PASSWORD_HASH;
+  try {
+    process.env.WEB_ADMIN_PASSWORD_HASH = hashPassword('scrypt-secret-123');
+    assert.equal(verifyWebAdminPassword('scrypt-secret-123'), true);
+    assert.equal(verifyWebAdminPassword('wrong-secret'), false);
+
+    process.env.WEB_ADMIN_PASSWORD_HASH = 'plain-configured-pass!';
+    assert.equal(verifyWebAdminPassword('plain-configured-pass!'), true);
+    assert.equal(verifyWebAdminPassword('wrong-pass'), false);
+
+    process.env.WEB_ADMIN_PASSWORD_HASH = '';
+    assert.equal(verifyWebAdminPassword('anything'), false);
+  } finally {
+    if (orig === undefined) delete process.env.WEB_ADMIN_PASSWORD_HASH;
+    else process.env.WEB_ADMIN_PASSWORD_HASH = orig;
+  }
 });
 
 test('issueSessionToken and verifySessionToken validate authentic tokens and reject tampered tokens', () => {

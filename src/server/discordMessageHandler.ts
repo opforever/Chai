@@ -3,10 +3,10 @@ import {
   appendActivityLog,
   getChannelWebhook,
   getWebhookMessageCharacter,
+  hasProcessedDiscordMessage,
   listCharacters,
 } from './db.js';
 import {
-  buildCharacterMessageComponents,
   sendChannelReplyMessage,
   sendCharacterWebhookMessage,
   triggerChannelTyping,
@@ -69,7 +69,7 @@ export async function handleDiscordMessageEvent(
   if (!event.content || event.author.bot || event.webhook_id) {
     return { handled: false, reason: 'ignored_bot_or_empty' };
   }
-  if (event.id && isDuplicateEvent(event.id)) {
+  if (event.id && (isDuplicateEvent(event.id) || (await hasProcessedDiscordMessage(event.id)))) {
     return { handled: false, reason: 'duplicate_event' };
   }
 
@@ -108,8 +108,16 @@ export async function handleDiscordMessageEvent(
   });
 
   if (!match) {
-    const looksIntended =
-      event.content.includes('@') || Boolean(event.referenced_message?.id);
+    const botId = event.bot_user_id ?? process.env.DISCORD_APPLICATION_ID ?? null;
+    const mentionedBot =
+      Boolean(botId) &&
+      (event.content.includes(`<@${botId}>`) || event.content.includes(`<@!${botId}>`));
+    const repliedToBotOrWebhook = Boolean(
+      event.referenced_message?.webhook_id || event.referenced_message?.author?.bot
+    );
+    const typedPlainAtMention = /(^|\s)@[a-z0-9_]/i.test(event.content);
+    const looksIntended = mentionedBot || repliedToBotOrWebhook || typedPlainAtMention;
+
     if (looksIntended) {
       await appendActivityLog({
         level: 'warn',
@@ -166,7 +174,6 @@ export async function handleDiscordMessageEvent(
           avatarUrl: match.character.avatar_url,
           avatarVersion: match.character.updated_at,
           content: reply,
-          components: buildCharacterMessageComponents(match.character.id),
           botToken,
         });
 

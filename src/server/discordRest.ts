@@ -129,6 +129,40 @@ export const SLASH_COMMANDS_PAYLOAD = [
     ],
   },
   {
+    name: 'debate',
+    description: 'Start a live AI debate between two characters on a specific topic',
+    options: [
+      {
+        type: 3, // STRING
+        name: 'character1',
+        description: 'First debater',
+        required: true,
+        autocomplete: true,
+      },
+      {
+        type: 3, // STRING
+        name: 'character2',
+        description: 'Second debater',
+        required: true,
+        autocomplete: true,
+      },
+      {
+        type: 3, // STRING
+        name: 'topic',
+        description: 'Topic for the characters to debate',
+        required: true,
+      },
+      {
+        type: 4, // INTEGER
+        name: 'rounds',
+        description: 'Number of debate rounds (1-5, default 2)',
+        required: false,
+        min_value: 1,
+        max_value: 5,
+      },
+    ],
+  },
+  {
     type: 3, // MESSAGE Context Menu (Apps -> Reply to Character)
     name: 'Reply to Character',
   },
@@ -169,26 +203,23 @@ export function resolveDiscordAvatarUrl(
 }
 
 export function buildCharacterMessageComponents(
-  characterId: string,
+  _characterId: string,
   continueUrl?: string
 ) {
-  const buttons: unknown[] = [
+  if (!continueUrl) return [];
+  return [
     {
-      type: 2,
-      style: 1,
-      label: 'Reply',
-      custom_id: `char_reply:${characterId}`,
+      type: 1,
+      components: [
+        {
+          type: 2,
+          style: 5,
+          label: 'Continue setup',
+          url: continueUrl,
+        },
+      ],
     },
   ];
-  if (continueUrl) {
-    buttons.push({
-      type: 2,
-      style: 5,
-      label: 'Continue setup',
-      url: continueUrl,
-    });
-  }
-  return [{ type: 1, components: buttons }];
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -248,7 +279,9 @@ export async function editOriginalInteractionResponse(params: {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           content: params.content.slice(0, 2000),
-          ...(params.components ? { components: params.components } : {}),
+          ...(params.components && params.components.length > 0
+            ? { components: params.components }
+            : {}),
         }),
       }
     );
@@ -308,6 +341,33 @@ export async function listBotGuilds(botToken: string): Promise<DiscordGuildSumma
       name: g.name,
       icon: g.icon ?? null,
     }));
+  } catch {
+    return [];
+  }
+}
+
+export interface DiscordTextChannelSummary {
+  id: string;
+  name: string;
+  type: number;
+}
+
+export async function listGuildTextChannels(
+  guildId: string,
+  botToken: string
+): Promise<DiscordTextChannelSummary[]> {
+  try {
+    const channels = await discordFetch<
+      Array<{ id: string; name?: string; type: number; position?: number }>
+    >(`/guilds/${guildId}/channels`, botToken, { method: 'GET' });
+    return (channels ?? [])
+      .filter((c) => c.type === 0 || c.type === 5)
+      .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+      .map((c) => ({
+        id: c.id,
+        name: c.name || c.id,
+        type: c.type,
+      }));
   } catch {
     return [];
   }

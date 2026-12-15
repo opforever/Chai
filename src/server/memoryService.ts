@@ -8,6 +8,7 @@ import {
 import type { MemorySnapshot } from '../core/types.js';
 import {
   addMemoryFacts,
+  appendActivityLog,
   appendMemoryMessage,
   archiveMemoryMessages,
   deleteMemoryFacts,
@@ -189,7 +190,8 @@ export async function chatWithCharacter(params: {
     });
   }
 
-  // Persist user turn and assistant turn
+  // Persist user turn and assistant turn with strictly increasing timestamps
+  const userCreatedAt = new Date().toISOString();
   const userMsg = await appendMemoryMessage({
     character_id: character.id,
     scope_key: params.scopeKey,
@@ -199,9 +201,13 @@ export async function chatWithCharacter(params: {
     content: cleanInput,
     discord_message_id: params.discordMessageId ?? null,
     reply_to_id: params.replyToId ?? null,
+    created_at: userCreatedAt,
   });
 
-  const assistantMsg = await appendMemoryMessage({
+  const assistantCreatedAt = new Date(
+    Math.max(Date.now(), Date.parse(userMsg.created_at) + 1)
+  ).toISOString();
+  await appendMemoryMessage({
     character_id: character.id,
     scope_key: params.scopeKey,
     role: 'assistant',
@@ -210,22 +216,26 @@ export async function chatWithCharacter(params: {
     content: boundedReply,
     discord_message_id: null,
     reply_to_id: userMsg.id,
+    created_at: assistantCreatedAt,
   });
 
-  // Update turn counter and enforce Tier 1 working memory cap
-  const nextActive = [...activeMessages, userMsg, assistantMsg];
-  const trimAfterTurn = trimWorkingWindow(nextActive, DEFAULT_MEMORY_CONFIG);
-
   const finalizeMemoryTask = (async () => {
+    // Re-read latest DB state & active working window so concurrent turns never clobber summaries/counts
+    const [latestState, latestActive] = await Promise.all([
+      getMemoryState(character.id, params.scopeKey),
+      listActiveWorkingMessages(character.id, params.scopeKey),
+    ]);
+    const trimAfterTurn = trimWorkingWindow(latestActive, DEFAULT_MEMORY_CONFIG);
+
     const compactionPromise =
       trimAfterTurn.evicted.length > 0
         ? consolidateMemoryWithLLM({
-            existingSummary: state.rolling_summary,
+            existingSummary: latestState.rolling_summary,
             evictedMessages: trimAfterTurn.evicted,
             characterName: character.name,
             maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
           })
-        : Promise.resolve(state.rolling_summary);
+        : Promise.resolve(latestState.rolling_summary);
 
     const extractionPromise = extractDurableFactsWithLLM({
       userMessage: cleanInput,
@@ -242,7 +252,7 @@ export async function chatWithCharacter(params: {
     const didCompact = trimAfterTurn.evicted.length > 0;
     const lastConsolidated = didCompact
       ? new Date().toISOString()
-      : state.last_consolidated_at;
+      : latestState.last_consolidated_at;
 
     await Promise.all([
       didCompact
@@ -252,9 +262,9 @@ export async function chatWithCharacter(params: {
           )
         : Promise.resolve(),
       upsertMemoryState({
-        ...state,
+        ...latestState,
         rolling_summary: nextSummary,
-        total_turns: state.total_turns + 1,
+        total_turns: latestState.total_turns + 1,
         last_consolidated_at: lastConsolidated,
       }),
     ]);
@@ -273,7 +283,17 @@ export async function chatWithCharacter(params: {
   })();
 
   if (params.scheduleBackground && params.skipSnapshot) {
-    params.scheduleBackground(finalizeMemoryTask.catch(() => {}));
+    params.scheduleBackground(
+      finalizeMemoryTask.catch((err) => {
+        void appendActivityLog({
+          level: 'warn',
+          source: 'system',
+          title: `Memory finalization warning (${character.name})`,
+          detail: (err as Error).message || 'Failed to finalize memory turn.',
+          character_name: character.name,
+        });
+      })
+    );
   } else {
     await finalizeMemoryTask;
   }

@@ -28,9 +28,11 @@ import {
   editOriginalInteractionResponse,
   ensureMentionableCharacterRole,
   getPublicAppBaseUrl,
+  sendChannelReplyMessage,
   sendCharacterWebhookMessage,
   triggerChannelTyping,
 } from './discordRest.js';
+import { clampDebateRounds, runCharacterDebate } from './debateService.js';
 import { chatWithCharacter, getMemorySnapshot } from './memoryService.js';
 
 interface DiscordModalNode {
@@ -60,12 +62,12 @@ export interface DiscordInteractionPayload {
     options?: Array<{
       name: string;
       type: number;
-      value?: string;
+      value?: string | number | boolean;
       focused?: boolean;
       options?: Array<{
         name: string;
         type: number;
-        value?: string;
+        value?: string | number | boolean;
         focused?: boolean;
       }>;
     }>;
@@ -361,7 +363,6 @@ async function runCharacterReplyInteraction(params: {
         avatarUrl: char.avatar_url,
         avatarVersion: char.updated_at,
         content: formattedContent,
-        components: buildCharacterMessageComponents(char.id),
         botToken,
       });
       if (sent && appId) {
@@ -378,7 +379,6 @@ async function runCharacterReplyInteraction(params: {
         applicationId: appId,
         interactionToken: interaction.token,
         content: `**${char.name}:** ${replyText}`,
-        components: buildCharacterMessageComponents(char.id),
       });
     }
   };
@@ -463,7 +463,6 @@ async function runCharacterReplyInteraction(params: {
       content: quoteUserMessage
         ? `> *${username}: ${userMessage.slice(0, 120)}*\n${result.reply}`
         : result.reply,
-      components: buildCharacterMessageComponents(char.id),
       botToken,
     });
     return {
@@ -479,7 +478,6 @@ async function runCharacterReplyInteraction(params: {
     type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
     data: {
       content: `**${char.name}:** ${result.reply}`,
-      components: buildCharacterMessageComponents(char.id),
     },
   };
 }
@@ -602,6 +600,219 @@ export async function handleDiscordInteraction(
       });
     }
 
+    // 3c. Top-level /debate command (two characters debating a topic)
+    if (commandName === 'debate') {
+      const opts = Object.fromEntries(
+        (interaction.data?.options ?? []).map((o) => [o.name, o.value ?? ''])
+      );
+      const name1 = String(opts.character1 || '').trim();
+      const name2 = String(opts.character2 || '').trim();
+      const topic = String(opts.topic || '').trim();
+      const rounds = clampDebateRounds(opts.rounds);
+
+      if (!name1 || !name2 || topic.length < 3) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: 'Provide two characters and a topic (at least 3 characters).',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      const [charA, charB] = await Promise.all([
+        findCharacterByName(name1, guildId),
+        findCharacterByName(name2, guildId),
+      ]);
+
+      if (!charA || !charB) {
+        const missing = !charA ? name1 : name2;
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: `Character "${missing}" not found. Try \`/character list\`.`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      if (charA.id === charB.id) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: 'Pick two different characters to debate each other!',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      const appId = interaction.application_id || process.env.DISCORD_APPLICATION_ID || '';
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      const scopeKey = `channel:${channelId}`;
+
+      if (options?.scheduleBackground) {
+        const task = (async () => {
+          const startedAt = Date.now();
+          try {
+            if (botToken && channelId !== 'dm') {
+              await sendChannelReplyMessage({
+                channelId,
+                content:
+                  `🎙️ **Character Debate** — **${charA.name}** vs **${charB.name}**\n` +
+                  `**Topic:** ${topic}\n` +
+                  `*${rounds} round${rounds === 1 ? '' : 's'} · Started by ${username}*`,
+                botToken,
+              });
+              void triggerChannelTyping(channelId, botToken);
+            }
+
+            const result = await runCharacterDebate({
+              characterAId: charA.id,
+              characterBId: charB.id,
+              topic,
+              rounds,
+              scopeKey,
+              onTurnReady: async (turn) => {
+                if (!botToken || channelId === 'dm') return;
+                const turnChar = turn.speaker === 'A' ? charA : charB;
+                const formatted = `*[Round ${turn.round}/${rounds}]*\n${turn.content}`;
+                const sent = await sendCharacterWebhookMessage({
+                  channelId,
+                  guildId,
+                  characterId: turnChar.id,
+                  username: turnChar.name,
+                  avatarUrl: turnChar.avatar_url,
+                  avatarVersion: turnChar.updated_at,
+                  content: formatted,
+                  botToken,
+                });
+                if (!sent) {
+                  await sendChannelReplyMessage({
+                    channelId,
+                    content: `**${turnChar.name}** *[Round ${turn.round}/${rounds}]*:\n${turn.content}`,
+                    botToken,
+                  });
+                }
+                if (turn.round < rounds || turn.speaker === 'A') {
+                  void triggerChannelTyping(channelId, botToken);
+                }
+              },
+            });
+
+            if (botToken && channelId !== 'dm') {
+              await sendChannelReplyMessage({
+                channelId,
+                content: `🏁 **Debate Concluded** — **${charA.name}** vs **${charB.name}** (${result.turns.length} turns · ${result.totalLatencyMs}ms).`,
+                botToken,
+              });
+              if (appId) {
+                await deleteOriginalInteractionResponse({
+                  applicationId: appId,
+                  interactionToken: interaction.token,
+                });
+              }
+            } else if (appId) {
+              const transcript = result.turns
+                .map((t) => `**${t.character_name} (R${t.round}):** ${t.content}`)
+                .join('\n\n');
+              await editOriginalInteractionResponse({
+                applicationId: appId,
+                interactionToken: interaction.token,
+                content: `🎙️ **${charA.name} vs ${charB.name}** — *${topic}*\n\n${transcript}`.slice(
+                  0,
+                  2000
+                ),
+              });
+            }
+
+            await appendActivityLog({
+              level: 'info',
+              source: 'interaction',
+              title: `Debate: ${charA.name} vs ${charB.name}`,
+              detail: `Topic: "${topic}" (${rounds} rounds, ${result.turns.length} turns)`,
+              channel_id: channelId,
+              character_name: `${charA.name} vs ${charB.name}`,
+              latency_ms: Date.now() - startedAt,
+            });
+          } catch (err) {
+            const msg = (err as Error).message || 'Unknown error';
+            await appendActivityLog({
+              level: 'error',
+              source: /tokenharbor|empty completion|aborted|429|timeout/i.test(msg)
+                ? 'tokenharbor'
+                : 'interaction',
+              title: `Debate failed (${charA.name} vs ${charB.name})`,
+              detail: msg,
+              channel_id: channelId,
+              character_name: `${charA.name} vs ${charB.name}`,
+              latency_ms: Date.now() - startedAt,
+            });
+            if (appId) {
+              await editOriginalInteractionResponse({
+                applicationId: appId,
+                interactionToken: interaction.token,
+                content: `Debate failed: ${msg}`,
+              });
+            }
+          }
+        })();
+
+        options.scheduleBackground(task);
+        return {
+          type: DISCORD_RESPONSE_TYPE.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
+          data: { flags: DISCORD_MESSAGE_FLAG_EPHEMERAL },
+        };
+      }
+
+      // Synchronous fallback (e.g. local tests without scheduleBackground)
+      const result = await runCharacterDebate({
+        characterAId: charA.id,
+        characterBId: charB.id,
+        topic,
+        rounds,
+        scopeKey,
+      });
+      if (botToken && channelId !== 'dm') {
+        await sendChannelReplyMessage({
+          channelId,
+          content: `🎙️ **Character Debate** — **${charA.name}** vs **${charB.name}**\n**Topic:** ${topic}`,
+          botToken,
+        });
+        for (const turn of result.turns) {
+          const turnChar = turn.speaker === 'A' ? charA : charB;
+          await sendCharacterWebhookMessage({
+            channelId,
+            guildId,
+            characterId: turnChar.id,
+            username: turnChar.name,
+            avatarUrl: turnChar.avatar_url,
+            avatarVersion: turnChar.updated_at,
+            content: `*[Round ${turn.round}/${rounds}]*\n${turn.content}`,
+            botToken,
+          });
+        }
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: `Debate **${charA.name} vs ${charB.name}** completed (${result.turns.length} turns).`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      const transcript = result.turns
+        .map((t) => `**${t.character_name} (R${t.round}):** ${t.content}`)
+        .join('\n\n');
+      return {
+        type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+        data: {
+          content: `🎙️ **${charA.name} vs ${charB.name}** — *${topic}*\n\n${transcript}`.slice(
+            0,
+            2000
+          ),
+        },
+      };
+    }
+
     if (commandName !== 'character') {
       return {
         type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
@@ -615,7 +826,7 @@ export async function handleDiscordInteraction(
     const sub = interaction.data?.options?.[0];
     const subName = sub?.name;
     const subOpts = Object.fromEntries(
-      (sub?.options ?? []).map((o) => [o.name, o.value ?? ''])
+      (sub?.options ?? []).map((o) => [o.name, String(o.value ?? '')])
     );
 
     if (subName === 'create') {
@@ -723,7 +934,7 @@ export async function handleDiscordInteraction(
       return {
         type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
         data: {
-          content: `Summoned **${char.name}** to this channel. Click **Reply** on their message, use \`/talk\`, or mention ${mentionText}!`,
+          content: `Summoned **${char.name}** to this channel. Reply to their message, use \`/talk\`, or mention ${mentionText}!`,
           flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
         },
       };

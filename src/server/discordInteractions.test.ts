@@ -123,13 +123,12 @@ test('Discord 2-page character creation flow persists draft, opens page 2, and s
   assert.equal(found.answer_length, 'short');
   assert.equal(found.nsfw_enabled, false);
 
-  // 5. Verify spawn greeting includes pure-Vercel Reply button + Continue setup link
+  // 5. Verify spawn greeting includes Continue setup link without a per-message Reply button
   const spawnComponents = (finalResp.data as {
     components: Array<{ components: Array<{ label: string; custom_id?: string }> }>;
   }).components[0].components;
-  assert.equal(spawnComponents[0].label, 'Reply');
-  assert.equal(spawnComponents[0].custom_id, `char_reply:${found.id}`);
-  assert.equal(spawnComponents[1].label, 'Continue setup');
+  assert.equal(spawnComponents.length, 1);
+  assert.equal(spawnComponents[0].label, 'Continue setup');
 
   // 6. Click Reply button -> Opens Talk-to modal
   const replyBtnResp = await handleDiscordInteraction({
@@ -585,6 +584,306 @@ test('Activity logs endpoints and gateway-probe log disconnects and TokenHarbor 
   } finally {
     server.close();
     await deleteCharacter(char.id);
+    await clearActivityLogs();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    if (origThKey === undefined) delete process.env.TOKENHARBOR_API_KEY;
+    else process.env.TOKENHARBOR_API_KEY = origThKey;
+  }
+});
+
+test('handleDiscordMessageEvent ignores human-to-human replies without logging warnings and deduplicates repeat events', async () => {
+  const { clearActivityLogs, createCharacter, deleteCharacter, listActivityLogs } = await import('./db');
+  const { handleDiscordMessageEvent } = await import('./discordMessageHandler');
+
+  await clearActivityLogs();
+
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origThKey = process.env.TOKENHARBOR_API_KEY;
+  const origAppId = process.env.DISCORD_APPLICATION_ID;
+  const origFetch = globalThis.fetch;
+
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+  process.env.TOKENHARBOR_API_KEY = 'test-th-key';
+  process.env.DISCORD_APPLICATION_ID = 'bot-app-999';
+
+  const char = await createCharacter({
+    name: 'WhisperGuard',
+    personality_traits: ['calm'],
+    gender: 'Female',
+    appearance: 'Blue scarf',
+    backstory: 'Signal watcher.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: 'g-noise-1',
+  });
+
+  let llmCalls = 0;
+  let webhookCalls = 0;
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    url: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const u = String(url);
+    if (u.includes('/chat/completions')) {
+      llmCalls += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Loud and clear, husSON.' } }],
+          usage: { total_tokens: 18 },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith('/channels/ch-noise-1/webhooks')) {
+      if ((init?.method || 'GET') === 'POST') {
+        return new Response(JSON.stringify({ id: 'wh-n1', token: 'tok-n1' }), { status: 200 });
+      }
+      return new Response(JSON.stringify([{ id: 'wh-n1', token: 'tok-n1', name: 'HarborCord Personas' }]), {
+        status: 200,
+      });
+    }
+    if (u.includes('/webhooks/wh-n1/tok-n1')) {
+      webhookCalls += 1;
+      return new Response(JSON.stringify({ id: 'wh-msg-n1' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  try {
+    // 1. Human replying to another human (not a bot/webhook) with plain text -> ignored cleanly, zero warn logs
+    const humanReplyResult = await handleDiscordMessageEvent({
+      id: 'msg-human-reply-1',
+      channel_id: 'ch-noise-1',
+      guild_id: 'g-noise-1',
+      content: 'Nga',
+      author: { id: 'human-1', username: 'husSON', bot: false },
+      referenced_message: {
+        id: 'msg-human-orig',
+        content: 'hey',
+        author: { id: 'human-2', username: 'Friend', bot: false },
+      },
+    });
+    assert.equal(humanReplyResult.handled, false);
+    assert.equal(llmCalls, 0);
+    assert.equal((await listActivityLogs()).length, 0);
+
+    // 2. Duplicate @WhisperGuard message event -> handled once, second call deduplicated
+    const first = await handleDiscordMessageEvent({
+      id: 'msg-dedupe-1',
+      channel_id: 'ch-noise-1',
+      guild_id: 'g-noise-1',
+      content: '@WhisperGuard ping',
+      author: { id: 'human-1', username: 'husSON', bot: false },
+    });
+    assert.equal(first.handled, true);
+    assert.equal(webhookCalls, 1);
+
+    const second = await handleDiscordMessageEvent({
+      id: 'msg-dedupe-1',
+      channel_id: 'ch-noise-1',
+      guild_id: 'g-noise-1',
+      content: '@WhisperGuard ping',
+      author: { id: 'human-1', username: 'husSON', bot: false },
+    });
+    assert.equal(second.handled, false);
+    assert.match(second.reason || '', /Duplicate/i);
+    assert.equal(webhookCalls, 1);
+  } finally {
+    await deleteCharacter(char.id);
+    await clearActivityLogs();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    if (origThKey === undefined) delete process.env.TOKENHARBOR_API_KEY;
+    else process.env.TOKENHARBOR_API_KEY = origThKey;
+    if (origAppId === undefined) delete process.env.DISCORD_APPLICATION_ID;
+    else process.env.DISCORD_APPLICATION_ID = origAppId;
+  }
+});
+
+test('/debate slash command and Web API endpoints run two-character debates without Reply buttons', async () => {
+  const http = await import('node:http');
+  const { createApiApp } = await import('./app');
+  const { issueSessionToken } = await import('./auth');
+  const { clearActivityLogs, createCharacter, deleteCharacter } = await import('./db');
+
+  await clearActivityLogs();
+
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origThKey = process.env.TOKENHARBOR_API_KEY;
+  const origFetch = globalThis.fetch;
+
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+  process.env.TOKENHARBOR_API_KEY = 'test-th-key';
+
+  const charA = await createCharacter({
+    name: 'DebaterAlpha',
+    personality_traits: ['analytical', 'firm'],
+    gender: 'Male',
+    appearance: 'Silver monocle',
+    backstory: 'Believes strict order prevents chaos.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: 'g-debate-1',
+  });
+  const charB = await createCharacter({
+    name: 'DebaterBeta',
+    personality_traits: ['rebellious', 'sharp'],
+    gender: 'Female',
+    appearance: 'Crimson jacket',
+    backstory: 'Defends radical freedom over rigid rules.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: 'g-debate-1',
+  });
+
+  const webhookPayloads: Array<Record<string, unknown>> = [];
+  const botChannelPosts: Array<Record<string, unknown>> = [];
+  let turnSeq = 0;
+
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    url: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const u = String(url);
+    const bodyText = typeof init?.body === 'string' ? init.body : '';
+    if (u.includes('/chat/completions')) {
+      turnSeq += 1;
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: `Debate point #${turnSeq} from the arena.` } }],
+          usage: { total_tokens: 42 },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith('/channels/ch-debate-1/webhooks')) {
+      if ((init?.method || 'GET') === 'POST') {
+        return new Response(JSON.stringify({ id: 'wh-deb-1', token: 'tok-deb-1' }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify([{ id: 'wh-deb-1', token: 'tok-deb-1', name: 'HarborCord Personas' }]),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/webhooks/wh-deb-1/tok-deb-1')) {
+      webhookPayloads.push(JSON.parse(bodyText));
+      return new Response(JSON.stringify({ id: `wh-msg-${webhookPayloads.length}` }), { status: 200 });
+    }
+    if (u.includes('/channels/ch-debate-1/messages')) {
+      botChannelPosts.push(JSON.parse(bodyText));
+      return new Response(JSON.stringify({ id: `bot-msg-${botChannelPosts.length}` }), { status: 200 });
+    }
+    if (u.includes('/webhooks/app-debate/tok-debate-cmd')) {
+      return new Response(JSON.stringify({ id: 'followup-1' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const { token } = issueSessionToken();
+
+  try {
+    // 1. Autocomplete for /debate character2
+    const autoRes = await handleDiscordInteraction({
+      id: 'int-deb-auto',
+      type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND_AUTOCOMPLETE,
+      token: 'tok-deb-auto',
+      guild_id: 'g-debate-1',
+      channel_id: 'ch-debate-1',
+      data: {
+        name: 'debate',
+        options: [{ name: 'character2', type: 3, value: 'Beta', focused: true }],
+      },
+    });
+    assert.equal(autoRes.type, DISCORD_RESPONSE_TYPE.APPLICATION_COMMAND_AUTOCOMPLETE_RESULT);
+    const choices = (autoRes.data as { choices: Array<{ value: string }> }).choices;
+    assert.ok(choices.some((c) => c.value === 'DebaterBeta'));
+
+    // 2. /debate slash command with scheduleBackground posts opener, 2 webhook turns (no Reply button), and closer
+    const pending: Promise<void>[] = [];
+    const cmdRes = await handleDiscordInteraction(
+      {
+        id: 'int-deb-cmd',
+        application_id: 'app-debate',
+        type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+        token: 'tok-debate-cmd',
+        guild_id: 'g-debate-1',
+        channel_id: 'ch-debate-1',
+        member: { user: { id: 'u-mod', username: 'husSON' } },
+        data: {
+          name: 'debate',
+          options: [
+            { name: 'character1', type: 3, value: 'DebaterAlpha' },
+            { name: 'character2', type: 3, value: 'DebaterBeta' },
+            { name: 'topic', type: 3, value: 'Should AI rule the city?' },
+            { name: 'rounds', type: 4, value: 1 },
+          ],
+        },
+      },
+      { scheduleBackground: (task) => pending.push(task) }
+    );
+    assert.equal(cmdRes.type, DISCORD_RESPONSE_TYPE.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE);
+    await Promise.allSettled(pending);
+
+    assert.equal(webhookPayloads.length, 2);
+    assert.equal(webhookPayloads[0].username, 'DebaterAlpha');
+    assert.equal(webhookPayloads[1].username, 'DebaterBeta');
+    // Verify NO Reply buttons were attached
+    assert.equal(webhookPayloads[0].components, undefined);
+    assert.equal(webhookPayloads[1].components, undefined);
+    // Moderator opener + closer posted to channel
+    assert.ok(botChannelPosts.length >= 2);
+    assert.match(String(botChannelPosts[0].content), /Character Debate/);
+    assert.match(String(botChannelPosts[botChannelPosts.length - 1].content), /Debate Concluded/);
+
+    // 3. Web Studio step-by-step endpoints (/api/debate/turn + /api/debate/finalize)
+    const turnRes = await origFetch(`${baseUrl}/api/debate/turn`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        characterAId: charA.id,
+        characterBId: charB.id,
+        topic: 'Order vs Freedom',
+        round: 1,
+        totalRounds: 2,
+        speaker: 'A',
+        transcript: [],
+      }),
+    });
+    assert.equal(turnRes.status, 200);
+    const turnJson = (await turnRes.json()) as { turn: { character_name: string; content: string } };
+    assert.equal(turnJson.turn.character_name, 'DebaterAlpha');
+    assert.match(turnJson.turn.content, /Debate point/);
+
+    // 4. Rejects same-character debate
+    const badRes = await origFetch(`${baseUrl}/api/debate`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        characterAId: charA.id,
+        characterBId: charA.id,
+        topic: 'Invalid matchup',
+        rounds: 1,
+      }),
+    });
+    assert.equal(badRes.status, 400);
+  } finally {
+    server.close();
+    await deleteCharacter(charA.id);
+    await deleteCharacter(charB.id);
     await clearActivityLogs();
     (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
     if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
