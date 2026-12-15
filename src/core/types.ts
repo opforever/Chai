@@ -153,3 +153,24 @@ export interface WebhookMessageRecord {
   character_id: string;
   created_at: string;
 }
+
+export type ActivityLogLevel = 'info' | 'warn' | 'error';
+
+export type ActivityLogSource =
+  | 'gateway'
+  | 'interaction'
+  | 'tokenharbor'
+  | 'webhook'
+  | 'system';
+
+export interface ActivityLogEntry {
+  id: string;
+  level: ActivityLogLevel;
+  source: ActivityLogSource;
+  title: string;
+  detail: string;
+  channel_id: string | null;
+  character_name: string | null;
+  latency_ms: number | null;
+  created_at: string;
+}

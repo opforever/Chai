@@ -3,6 +3,9 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
+  ActivityLogEntry,
+  ActivityLogLevel,
+  ActivityLogSource,
   ChannelWebhookRecord,
   Character,
   CharacterCreateInput,
@@ -25,6 +28,7 @@ interface LocalStoreData {
   memoryStates: MemoryState[];
   memoryMessages: MemoryMessage[];
   memoryFacts: MemoryFact[];
+  activityLogs?: ActivityLogEntry[];
 }
 
 const DEFAULT_SEED_CHARACTERS: Character[] = [
@@ -111,6 +115,7 @@ function createInitialStore(): LocalStoreData {
     memoryStates: [],
     memoryMessages: [],
     memoryFacts: [],
+    activityLogs: [],
   };
 }
 
@@ -237,6 +242,7 @@ function readLocalStore(): LocalStoreData {
       memoryStates: parsed.memoryStates ?? [],
       memoryMessages: parsed.memoryMessages ?? [],
       memoryFacts: parsed.memoryFacts ?? [],
+      activityLogs: parsed.activityLogs ?? [],
     };
   } catch {
     if (!inMemoryStore) inMemoryStore = createInitialStore();
@@ -1044,4 +1050,137 @@ export async function listScopesForCharacter(
     if (m.character_id === characterId) scopeSet.add(m.scope_key);
   }
   return Array.from(scopeSet);
+}
+
+// ---------------------------------------------------------------------------
+// Activity & Error Diagnostics Logs
+// ---------------------------------------------------------------------------
+
+const LOG_SENTINEL_USER_ID = '__harborcord_log__';
+const MAX_ACTIVITY_LOGS = 80;
+
+export async function appendActivityLog(input: {
+  level: ActivityLogLevel;
+  source: ActivityLogSource;
+  title: string;
+  detail?: string;
+  channel_id?: string | null;
+  character_name?: string | null;
+  latency_ms?: number | null;
+}): Promise<void> {
+  const entry: ActivityLogEntry = {
+    id: crypto.randomUUID(),
+    level: input.level,
+    source: input.source,
+    title: input.title.slice(0, 180),
+    detail: (input.detail ?? '').slice(0, 1200),
+    channel_id: input.channel_id ?? null,
+    character_name: input.character_name ?? null,
+    latency_ms: input.latency_ms ?? null,
+    created_at: new Date().toISOString(),
+  };
+
+  try {
+    if (getStorageMode() === 'supabase') {
+      const sb = getSupabase();
+      const { error } = await sb.from('activity_logs').insert(entry);
+      if (!error) return;
+
+      // Fallback when user hasn't run updated schema.sql yet: persist in character_drafts
+      const packed = JSON.stringify({
+        detail: entry.detail,
+        character_name: entry.character_name,
+        latency_ms: entry.latency_ms,
+      });
+      await sb.from('character_drafts').insert({
+        id: entry.id,
+        user_id: LOG_SENTINEL_USER_ID,
+        username: entry.level,
+        guild_id: entry.source,
+        channel_id: entry.channel_id,
+        avatar_url: null,
+        name: entry.title,
+        personality_traits: entry.character_name ? [entry.character_name] : [],
+        gender: 'Other',
+        appearance: packed,
+        created_at: entry.created_at,
+        expires_at: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+      });
+      return;
+    }
+
+    const store = readLocalStore();
+    const list = [entry, ...(store.activityLogs ?? [])].slice(0, MAX_ACTIVITY_LOGS);
+    store.activityLogs = list;
+    writeLocalStore(store);
+  } catch {
+    // Logging must never crash Discord event handling
+  }
+}
+
+export async function listActivityLogs(limit = 60): Promise<ActivityLogEntry[]> {
+  const safeLimit = Math.max(1, Math.min(100, limit));
+  try {
+    if (getStorageMode() === 'supabase') {
+      const sb = getSupabase();
+      const { data, error } = await sb
+        .from('activity_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(safeLimit);
+      if (!error && data) {
+        return data as ActivityLogEntry[];
+      }
+
+      const { data: draftRows } = await sb
+        .from('character_drafts')
+        .select('*')
+        .eq('user_id', LOG_SENTINEL_USER_ID)
+        .order('created_at', { ascending: false })
+        .limit(safeLimit);
+
+      return ((draftRows ?? []) as Array<Record<string, unknown>>).map((row) => {
+        let parsed: { detail?: string; character_name?: string | null; latency_ms?: number | null } = {};
+        try {
+          parsed = JSON.parse(String(row.appearance || '{}'));
+        } catch {
+          parsed = { detail: String(row.appearance || '') };
+        }
+        return {
+          id: String(row.id),
+          level: (['info', 'warn', 'error'].includes(String(row.username))
+            ? String(row.username)
+            : 'info') as ActivityLogLevel,
+          source: String(row.guild_id || 'system') as ActivityLogSource,
+          title: String(row.name || ''),
+          detail: parsed.detail ?? '',
+          channel_id: row.channel_id ? String(row.channel_id) : null,
+          character_name: parsed.character_name ?? null,
+          latency_ms: typeof parsed.latency_ms === 'number' ? parsed.latency_ms : null,
+          created_at: String(row.created_at),
+        };
+      });
+    }
+
+    const store = readLocalStore();
+    return (store.activityLogs ?? []).slice(0, safeLimit);
+  } catch {
+    return [];
+  }
+}
+
+export async function clearActivityLogs(): Promise<void> {
+  try {
+    if (getStorageMode() === 'supabase') {
+      const sb = getSupabase();
+      await sb.from('activity_logs').delete().neq('id', '00000000-0000-0000-0000-000000000000');
+      await sb.from('character_drafts').delete().eq('user_id', LOG_SENTINEL_USER_ID);
+      return;
+    }
+    const store = readLocalStore();
+    store.activityLogs = [];
+    writeLocalStore(store);
+  } catch {
+    // Non-fatal
+  }
 }

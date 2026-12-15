@@ -6,6 +6,7 @@ import {
 import { ANSWER_LENGTH_LABELS, formatSpawnGreeting } from '../core/characterPrompt.js';
 import type { AnswerLength, Character, CharacterGender } from '../core/types.js';
 import {
+  appendActivityLog,
   clearCharacterMemory,
   createCharacter,
   createCharacterDraft,
@@ -384,28 +385,51 @@ async function runCharacterReplyInteraction(params: {
 
   if (scheduleBackground) {
     const backgroundTask = (async () => {
+      const startedAt = Date.now();
       const botToken = process.env.DISCORD_BOT_TOKEN;
       if (botToken && channelId !== 'dm') {
         void triggerChannelTyping(channelId, botToken);
       }
       try {
-        await chatWithCharacter({
+        const res = await chatWithCharacter({
           characterId: char.id,
           scopeKey: `channel:${channelId}`,
           authorId: userId,
           authorName: username,
           content: userMessage,
           skipSnapshot: true,
+          scheduleBackground,
           onReplyReady: async ({ reply }) => {
             await deliverReply(reply);
           },
         });
+        await appendActivityLog({
+          level: 'info',
+          source: 'interaction',
+          title: `Slash/Modal reply as ${char.name}`,
+          detail: `${username}: "${userMessage.slice(0, 90)}" → "${res.reply.slice(0, 120)}"`,
+          channel_id: channelId,
+          character_name: char.name,
+          latency_ms: Date.now() - startedAt,
+        });
       } catch (err) {
+        const msg = (err as Error).message || 'Unknown error';
+        await appendActivityLog({
+          level: 'error',
+          source: /tokenharbor|empty completion|aborted|429|timeout/i.test(msg)
+            ? 'tokenharbor'
+            : 'interaction',
+          title: `Slash/Modal reply failed (${char.name})`,
+          detail: msg,
+          channel_id: channelId,
+          character_name: char.name,
+          latency_ms: Date.now() - startedAt,
+        });
         if (appId) {
           await editOriginalInteractionResponse({
             applicationId: appId,
             interactionToken: interaction.token,
-            content: `Could not reach **${char.name}**: ${(err as Error).message}`,
+            content: `Could not reach **${char.name}**: ${msg}`,
           });
         }
       }

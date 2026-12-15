@@ -132,6 +132,7 @@ export async function chatWithCharacter(params: {
   discordMessageId?: string | null;
   replyToId?: string | null;
   skipSnapshot?: boolean;
+  scheduleBackground?: (task: Promise<void>) => void;
   onReplyReady?: (info: {
     reply: string;
     model: string;
@@ -211,63 +212,70 @@ export async function chatWithCharacter(params: {
     reply_to_id: userMsg.id,
   });
 
-  // Update turn counter and enforce Tier 1 working memory cap immediately
+  // Update turn counter and enforce Tier 1 working memory cap
   const nextActive = [...activeMessages, userMsg, assistantMsg];
   const trimAfterTurn = trimWorkingWindow(nextActive, DEFAULT_MEMORY_CONFIG);
 
-  // Run Tier 2 rolling summary compaction and Tier 3 fact extraction in parallel
-  const compactionPromise =
-    trimAfterTurn.evicted.length > 0
-      ? consolidateMemoryWithLLM({
-          existingSummary: state.rolling_summary,
-          evictedMessages: trimAfterTurn.evicted,
-          characterName: character.name,
-          maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
-        })
-      : Promise.resolve(state.rolling_summary);
+  const finalizeMemoryTask = (async () => {
+    const compactionPromise =
+      trimAfterTurn.evicted.length > 0
+        ? consolidateMemoryWithLLM({
+            existingSummary: state.rolling_summary,
+            evictedMessages: trimAfterTurn.evicted,
+            characterName: character.name,
+            maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
+          })
+        : Promise.resolve(state.rolling_summary);
 
-  const extractionPromise = extractDurableFactsWithLLM({
-    userMessage: cleanInput,
-    assistantReply: boundedReply,
-    authorName: params.authorName,
-    characterName: character.name,
-  });
+    const extractionPromise = extractDurableFactsWithLLM({
+      userMessage: cleanInput,
+      assistantReply: boundedReply,
+      authorName: params.authorName,
+      characterName: character.name,
+    });
 
-  const [nextSummary, extracted] = await Promise.all([
-    compactionPromise,
-    extractionPromise,
-  ]);
+    const [nextSummary, extracted] = await Promise.all([
+      compactionPromise,
+      extractionPromise,
+    ]);
 
-  const didCompact = trimAfterTurn.evicted.length > 0;
-  const lastConsolidated = didCompact
-    ? new Date().toISOString()
-    : state.last_consolidated_at;
+    const didCompact = trimAfterTurn.evicted.length > 0;
+    const lastConsolidated = didCompact
+      ? new Date().toISOString()
+      : state.last_consolidated_at;
 
-  await Promise.all([
-    didCompact
-      ? archiveMemoryMessages(
-          trimAfterTurn.evicted.map((m) => m.id),
-          { characterId: character.id, scopeKey: params.scopeKey }
-        )
-      : Promise.resolve(),
-    upsertMemoryState({
-      ...state,
-      rolling_summary: nextSummary,
-      total_turns: state.total_turns + 1,
-      last_consolidated_at: lastConsolidated,
-    }),
-  ]);
+    await Promise.all([
+      didCompact
+        ? archiveMemoryMessages(
+            trimAfterTurn.evicted.map((m) => m.id),
+            { characterId: character.id, scopeKey: params.scopeKey }
+          )
+        : Promise.resolve(),
+      upsertMemoryState({
+        ...state,
+        rolling_summary: nextSummary,
+        total_turns: state.total_turns + 1,
+        last_consolidated_at: lastConsolidated,
+      }),
+    ]);
 
-  if (extracted.length > 0) {
-    await addMemoryFacts(character.id, params.scopeKey, extracted);
-    const allFacts = await listMemoryFacts(character.id, params.scopeKey);
-    const { evictedIds } = evictExcessFacts(
-      allFacts,
-      DEFAULT_MEMORY_CONFIG.maxStoredFacts
-    );
-    if (evictedIds.length > 0) {
-      await deleteMemoryFacts(evictedIds);
+    if (extracted.length > 0) {
+      await addMemoryFacts(character.id, params.scopeKey, extracted);
+      const allFacts = await listMemoryFacts(character.id, params.scopeKey);
+      const { evictedIds } = evictExcessFacts(
+        allFacts,
+        DEFAULT_MEMORY_CONFIG.maxStoredFacts
+      );
+      if (evictedIds.length > 0) {
+        await deleteMemoryFacts(evictedIds);
+      }
     }
+  })();
+
+  if (params.scheduleBackground && params.skipSnapshot) {
+    params.scheduleBackground(finalizeMemoryTask.catch(() => {}));
+  } else {
+    await finalizeMemoryTask;
   }
 
   const snapshot = params.skipSnapshot

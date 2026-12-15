@@ -465,3 +465,131 @@ test('/character summon auto-creates mentionable Discord role for legacy web cha
     else process.env.DISCORD_BOT_TOKEN = origBotToken;
   }
 });
+
+test('Activity logs endpoints and gateway-probe log disconnects and TokenHarbor failures clearly', async () => {
+  const http = await import('node:http');
+  const { createApiApp } = await import('./app');
+  const { issueSessionToken } = await import('./auth');
+  const { clearActivityLogs, createCharacter, deleteCharacter, listActivityLogs } = await import('./db');
+  const { handleDiscordMessageEvent } = await import('./discordMessageHandler');
+
+  await clearActivityLogs();
+
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origThKey = process.env.TOKENHARBOR_API_KEY;
+  const origFetch = globalThis.fetch;
+
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+  process.env.TOKENHARBOR_API_KEY = 'test-th-key';
+
+  const char = await createCharacter({
+    name: 'KaelenProbe',
+    personality_traits: ['alert'],
+    gender: 'Male',
+    appearance: 'Flight jacket',
+    backstory: 'Telemetry specialist.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+  });
+
+  const postedDiscordBodies: string[] = [];
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    url: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const u = String(url);
+    if (u.startsWith('https://harborcord-gateway.example.workers.dev')) {
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          connected: false,
+          botTag: 'Chai AI',
+          eventsForwarded: 2,
+          lastError: 'WebSocket closed (4000)',
+          lastHint: 'Stale socket closed during reconnect.',
+          lastRelayError: null,
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/chat/completions')) {
+      return new Response('Rate limit exceeded', { status: 429 });
+    }
+    if (u.includes('/channels/ch-err-1/messages')) {
+      postedDiscordBodies.push(String(init?.body || ''));
+      return new Response(JSON.stringify({ id: 'err-notice-1' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const { token } = issueSessionToken();
+
+  try {
+    // 1. Gateway probe records disconnected warning/error into activity logs
+    const probeRes = await origFetch(`${baseUrl}/api/discord/gateway-probe`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        gatewayUrl: 'https://harborcord-gateway.example.workers.dev',
+        action: 'status',
+      }),
+    });
+    assert.equal(probeRes.status, 200);
+    const probeJson = (await probeRes.json()) as {
+      ok: boolean;
+      status: { connected: boolean; lastError: string };
+    };
+    assert.equal(probeJson.ok, true);
+    assert.equal(probeJson.status.connected, false);
+
+    // 2. handleDiscordMessageEvent on TokenHarbor 429 logs error & replies visibly in Discord
+    await assert.rejects(() =>
+      handleDiscordMessageEvent({
+        id: 'msg-err-test-1',
+        channel_id: 'ch-err-1',
+        guild_id: 'g-err-1',
+        content: '@KaelenProbe status check',
+        author: { id: 'u1', username: 'husSON', bot: false },
+      })
+    );
+    assert.ok(
+      postedDiscordBodies.some((b) => b.includes("KaelenProbe couldn't reply right now"))
+    );
+
+    // 3. GET /api/logs returns both logged incidents
+    const logsRes = await origFetch(`${baseUrl}/api/logs`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(logsRes.status, 200);
+    const logsJson = (await logsRes.json()) as {
+      logs: Array<{ source: string; level: string; title: string }>;
+    };
+    assert.ok(logsJson.logs.some((l) => l.source === 'gateway' && l.level === 'error'));
+    assert.ok(logsJson.logs.some((l) => l.source === 'tokenharbor' && l.level === 'error'));
+
+    // 4. DELETE /api/logs clears logs
+    const delRes = await origFetch(`${baseUrl}/api/logs`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal((await listActivityLogs()).length, 0);
+  } finally {
+    server.close();
+    await deleteCharacter(char.id);
+    await clearActivityLogs();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    if (origThKey === undefined) delete process.env.TOKENHARBOR_API_KEY;
+    else process.env.TOKENHARBOR_API_KEY = origThKey;
+  }
+});

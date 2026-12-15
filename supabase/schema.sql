@@ -136,6 +136,22 @@ create trigger trg_memory_states_updated_at
   before update on public.memory_states
   for each row execute function public.set_updated_at();
 
+-- 7. Discord & AI Activity / Error Logs (for instant debugging in the Web Dashboard)
+create table if not exists public.activity_logs (
+  id uuid primary key default gen_random_uuid(),
+  level text not null default 'info' check (level in ('info', 'warn', 'error')),
+  source text not null default 'system',
+  title text not null,
+  detail text not null default '',
+  channel_id text,
+  character_name text,
+  latency_ms integer,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists idx_activity_logs_created
+  on public.activity_logs (created_at desc);
+
 -- Enable RLS (Server uses service_role key; public anon access denied by default)
 alter table public.characters enable row level security;
 alter table public.character_drafts enable row level security;
@@ -144,6 +160,7 @@ alter table public.webhook_messages enable row level security;
 alter table public.memory_states enable row level security;
 alter table public.memory_messages enable row level security;
 alter table public.memory_facts enable row level security;
+alter table public.activity_logs enable row level security;
 
 -- Ensure service_role always has full privileges on public schema tables & sequences
 grant usage on schema public to service_role;

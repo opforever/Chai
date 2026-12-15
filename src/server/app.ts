@@ -10,7 +10,9 @@ import { DEFAULT_MEMORY_CONFIG } from '../core/memoryEngine.js';
 import type { AnswerLength, CharacterGender, FactCategory } from '../core/types.js';
 import {
   addMemoryFacts,
+  appendActivityLog,
   checkDatabaseHealth,
+  clearActivityLogs,
   clearCharacterMemory,
   createCharacter,
   deleteCharacter,
@@ -18,6 +20,7 @@ import {
   getCharacter,
   getSeedAvatarPathForCharacter,
   getStorageMode,
+  listActivityLogs,
   listAllScopeMessages,
   listCharacters,
   listScopesForCharacter,
@@ -835,6 +838,12 @@ export function createApiApp() {
       const authHeader = req.header('Authorization') || '';
       const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
       if (!token || !safeTimingEqual(token, expectedSecret)) {
+        await appendActivityLog({
+          level: 'error',
+          source: 'gateway',
+          title: 'Gateway relay rejected (401 Unauthorized)',
+          detail: 'GATEWAY_RELAY_SECRET mismatch between Cloudflare Gateway and Vercel.',
+        });
         res.status(401).json({ error: 'Unauthorized gateway relay token.' });
         return;
       }
@@ -842,10 +851,112 @@ export function createApiApp() {
 
     try {
       const event = req.body as DiscordGatewayMessageEvent;
-      const outcome = await handleDiscordMessageEvent(event);
+      const outcome = await handleDiscordMessageEvent(event, {
+        scheduleBackground: (task) => waitUntil(task),
+      });
       res.json(outcome);
     } catch (err) {
+      const msg = (err as Error).message || 'Unknown error';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Live Activity & Error Logs (protected)
+  app.get('/api/logs', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const limit = Number(req.query.limit || 60);
+      const logs = await listActivityLogs(Number.isFinite(limit) ? limit : 60);
+      res.json({ logs, storageMode: getStorageMode() });
+    } catch (err) {
       res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.delete('/api/logs', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      await clearActivityLogs();
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  // Probe external Cloudflare Workers Gateway status or trigger /reconnect (protected)
+  app.post('/api/discord/gateway-probe', requireWebAdminAuth, async (req: Request, res: Response) => {
+    const rawUrl =
+      typeof req.body?.gatewayUrl === 'string' && req.body.gatewayUrl.trim()
+        ? req.body.gatewayUrl.trim()
+        : (process.env.CLOUDFLARE_GATEWAY_URL || '').trim();
+
+    if (!rawUrl) {
+      res.status(400).json({
+        error: 'Enter your Cloudflare Workers URL (e.g. https://harborcord-gateway.<name>.workers.dev).',
+      });
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error('Invalid protocol');
+      }
+    } catch {
+      res.status(400).json({ error: 'Invalid Cloudflare Gateway URL.' });
+      return;
+    }
+
+    const action = req.body?.action === 'reconnect' ? '/reconnect' : '/';
+    const targetUrl = `${parsed.origin}${action}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+
+    try {
+      const gwRes = await fetch(targetUrl, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      const text = await gwRes.text();
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        res.status(502).json({
+          error: `Gateway returned non-JSON HTTP ${gwRes.status}: ${text.slice(0, 160)}`,
+        });
+        return;
+      }
+
+      if (payload.connected === false || payload.lastError || payload.lastRelayError) {
+        await appendActivityLog({
+          level: payload.connected === false ? 'error' : 'warn',
+          source: 'gateway',
+          title:
+            payload.connected === false
+              ? 'Cloudflare Gateway disconnected'
+              : 'Cloudflare Gateway reported relay warning',
+          detail: [
+            payload.lastError ? `Gateway: ${String(payload.lastError)}` : null,
+            payload.lastHint ? `Hint: ${String(payload.lastHint)}` : null,
+            payload.lastRelayError ? `Relay: ${String(payload.lastRelayError)}` : null,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        });
+      }
+
+      res.json({ ok: true, probedUrl: targetUrl, status: payload });
+    } catch (err) {
+      clearTimeout(timer);
+      const msg = (err as Error).message || 'Probe failed';
+      await appendActivityLog({
+        level: 'error',
+        source: 'gateway',
+        title: 'Cloudflare Gateway unreachable',
+        detail: `${targetUrl}: ${msg}`,
+      });
+      res.status(502).json({ error: `Could not reach ${targetUrl}: ${msg}` });
     }
   });
 

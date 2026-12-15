@@ -37,6 +37,9 @@ export class DiscordGatewayDO implements DurableObject {
   private lastError: string | null = null;
   private lastHint: string | null = null;
   private lastRelayError: string | null = null;
+  private lastEventAt: string | null = null;
+  private lastCloseCode: number | null = null;
+  private lastCloseAt: string | null = null;
   private eventsForwarded = 0;
   private retryAttempts = 0;
   private connectWaiters: Array<() => void> = [];
@@ -90,6 +93,7 @@ export class DiscordGatewayDO implements DurableObject {
       this.seq = null;
       this.lastError = null;
       this.lastHint = null;
+      this.lastRelayError = null;
       await this.state.storage.delete(['sessionId', 'resumeGatewayUrl', 'seq']);
       await this.closeSocket(1000, 'Manual reconnect');
       if (token) {
@@ -120,6 +124,10 @@ export class DiscordGatewayDO implements DurableObject {
         lastError: this.lastError,
         lastHint: this.lastHint,
         lastRelayError: this.lastRelayError,
+        lastEventAt: this.lastEventAt,
+        lastCloseCode: this.lastCloseCode,
+        lastCloseAt: this.lastCloseAt,
+        retryAttempts: this.retryAttempts,
         hasSession: Boolean(this.sessionId),
       },
       { status }
@@ -184,6 +192,8 @@ export class DiscordGatewayDO implements DurableObject {
         if (this.ws !== ws) return;
         this.connected = false;
         this.ws = null;
+        this.lastCloseCode = event.code;
+        this.lastCloseAt = new Date().toISOString();
         const info = classifyDiscordCloseCode(event.code, event.reason);
         this.lastError = info.message;
         this.lastHint = info.hint;
@@ -296,8 +306,10 @@ export class DiscordGatewayDO implements DurableObject {
       }
 
       case 7: {
+        this.lastError = 'Discord requested gateway reconnect (op 7)';
         await this.closeSocket(4000, 'Reconnect requested by Discord');
         await this.ensureConnected();
+        await this.state.storage.setAlarm(Date.now() + 10_000);
         break;
       }
 
@@ -351,6 +363,7 @@ export class DiscordGatewayDO implements DurableObject {
             this.botUserId
           );
           if (!payload) return;
+          this.lastEventAt = new Date().toISOString();
 
           const relayUrl = normalizeRelayUrl(this.env.VERCEL_RELAY_URL);
           if (!relayUrl) {

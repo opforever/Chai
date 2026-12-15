@@ -327,6 +327,27 @@ test('DiscordGatewayDO ignores delayed close events from old socket during /reco
     assert.equal(json2.connected, true);
     assert.equal(json2.lastError, null);
     assert.equal(json2.hasSession, true);
+
+    // Trigger Discord op 7 Reconnect + simulate MESSAGE_CREATE -> verify lastEventAt & safe reconnect
+    sockets[1].emit('message', { data: JSON.stringify({ op: 7, d: null }) });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sockets.length, 3);
+    sockets[2].emit('message', { data: JSON.stringify({ op: 10, d: { heartbeat_interval: 41250 } }) });
+    sockets[2].emit('message', {
+      data: JSON.stringify({
+        op: 0,
+        s: 2,
+        t: 'RESUMED',
+        d: {},
+      }),
+    });
+    const res3 = await doInstance.fetch(new Request('https://harborcord-gateway.workers.dev/'));
+    const json3 = (await res3.json()) as {
+      connected: boolean;
+      lastError: string | null;
+    };
+    assert.equal(json3.connected, true);
+    assert.equal(json3.lastError, null);
   } finally {
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
   }

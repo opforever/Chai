@@ -1,5 +1,6 @@
 import { resolveCharacterFromMessage } from '../core/characterPrompt.js';
 import {
+  appendActivityLog,
   getChannelWebhook,
   getWebhookMessageCharacter,
   listCharacters,
@@ -56,7 +57,8 @@ function isDuplicateEvent(messageId: string): boolean {
  * Vercel relay /api/discord/message-event) for replies and @mentions.
  */
 export async function handleDiscordMessageEvent(
-  event: DiscordGatewayMessageEvent
+  event: DiscordGatewayMessageEvent,
+  options?: { scheduleBackground?: (task: Promise<void>) => void }
 ): Promise<{
   handled: boolean;
   characterName?: string;
@@ -71,8 +73,16 @@ export async function handleDiscordMessageEvent(
     return { handled: false, reason: 'duplicate_event' };
   }
 
+  const startedAt = Date.now();
   const characters = await listCharacters(event.guild_id ?? null);
   if (characters.length === 0) {
+    await appendActivityLog({
+      level: 'warn',
+      source: 'gateway',
+      title: 'Message skipped: no characters found',
+      detail: `Channel ${event.channel_id} (guild ${event.guild_id ?? 'DM'}) has 0 characters.`,
+      channel_id: event.channel_id,
+    });
     return { handled: false, reason: 'no_characters' };
   }
 
@@ -98,6 +108,17 @@ export async function handleDiscordMessageEvent(
   });
 
   if (!match) {
+    const looksIntended =
+      event.content.includes('@') || Boolean(event.referenced_message?.id);
+    if (looksIntended) {
+      await appendActivityLog({
+        level: 'warn',
+        source: 'gateway',
+        title: 'Mention or reply matched no character',
+        detail: `Text: "${event.content.slice(0, 120)}" · Active char: ${channelHook?.active_character_id ?? 'none'} · Available: ${characters.map((c) => c.name).slice(0, 8).join(', ')}`,
+        channel_id: event.channel_id,
+      });
+    }
     return { handled: false, reason: 'no_mention_or_reply_match' };
   }
 
@@ -118,44 +139,101 @@ export async function handleDiscordMessageEvent(
   }
 
   const speakerName = event.author.global_name || event.author.username || 'User';
-  const result = await chatWithCharacter({
-    characterId: match.character.id,
-    scopeKey: `channel:${event.channel_id}`,
-    authorId: event.author.id,
-    authorName: speakerName,
-    content: effectiveContent,
-    discordMessageId: event.id,
-    replyToId: event.referenced_message?.id ?? null,
-    skipSnapshot: true,
-    onReplyReady: async ({ reply }) => {
-      if (!botToken) return;
-      const sent = await sendCharacterWebhookMessage({
-        channelId: event.channel_id,
-        guildId: event.guild_id ?? null,
-        characterId: match.character.id,
-        username: match.character.name,
-        avatarUrl: match.character.avatar_url,
-        avatarVersion: match.character.updated_at,
-        content: reply,
-        components: buildCharacterMessageComponents(match.character.id),
-        botToken,
-      });
+  const delivery: {
+    method: 'webhook' | 'fallback_reply' | 'failed' | 'no_token';
+  } = {
+    method: botToken ? 'webhook' : 'no_token',
+  };
 
-      if (!sent) {
-        await sendChannelReplyMessage({
+  try {
+    const result = await chatWithCharacter({
+      characterId: match.character.id,
+      scopeKey: `channel:${event.channel_id}`,
+      authorId: event.author.id,
+      authorName: speakerName,
+      content: effectiveContent,
+      discordMessageId: event.id,
+      replyToId: event.referenced_message?.id ?? null,
+      skipSnapshot: true,
+      scheduleBackground: options?.scheduleBackground,
+      onReplyReady: async ({ reply }) => {
+        if (!botToken) return;
+        const sent = await sendCharacterWebhookMessage({
           channelId: event.channel_id,
-          content: `**${match.character.name}:** ${reply}`,
-          replyToMessageId: event.id,
+          guildId: event.guild_id ?? null,
+          characterId: match.character.id,
+          username: match.character.name,
+          avatarUrl: match.character.avatar_url,
+          avatarVersion: match.character.updated_at,
+          content: reply,
+          components: buildCharacterMessageComponents(match.character.id),
           botToken,
         });
-      }
-    },
-  });
 
-  return {
-    handled: true,
-    characterName: match.character.name,
-    matchType: match.matchType,
-    reply: result.reply,
-  };
+        if (!sent) {
+          const fallback = await sendChannelReplyMessage({
+            channelId: event.channel_id,
+            content: `**${match.character.name}:** ${reply}`,
+            replyToMessageId: event.id,
+            botToken,
+          });
+          delivery.method = fallback ? 'fallback_reply' : 'failed';
+        }
+      },
+    });
+
+    await appendActivityLog({
+      level:
+        delivery.method === 'failed'
+          ? 'error'
+          : delivery.method === 'fallback_reply'
+            ? 'warn'
+            : 'info',
+      source: delivery.method === 'webhook' ? 'gateway' : 'webhook',
+      title:
+        delivery.method === 'failed'
+          ? `Reply generated but Discord failed to post (${match.character.name})`
+          : delivery.method === 'fallback_reply'
+            ? `Posted via fallback reply as ${match.character.name} (webhook failed)`
+            : `Replied as ${match.character.name} (${match.matchType})`,
+      detail:
+        delivery.method === 'failed'
+          ? 'Both Discord webhook and standard channel reply failed. Verify Manage Webhooks & Send Messages permissions.'
+          : `${speakerName}: "${effectiveContent.slice(0, 90)}" → "${result.reply.slice(0, 120)}"`,
+      channel_id: event.channel_id,
+      character_name: match.character.name,
+      latency_ms: Date.now() - startedAt,
+    });
+
+    return {
+      handled: true,
+      characterName: match.character.name,
+      matchType: match.matchType,
+      reply: result.reply,
+    };
+  } catch (err) {
+    const errMsg = (err as Error).message || 'Unknown error';
+    const isLlm = /tokenharbor|empty completion|aborted|429|timeout/i.test(errMsg);
+    await appendActivityLog({
+      level: 'error',
+      source: isLlm ? 'tokenharbor' : 'gateway',
+      title: `Reply failed for ${match.character.name}`,
+      detail: errMsg,
+      channel_id: event.channel_id,
+      character_name: match.character.name,
+      latency_ms: Date.now() - startedAt,
+    });
+
+    if (botToken && event.channel_id) {
+      const shortErr = errMsg.replace(/\s+/g, ' ').slice(0, 140);
+      await sendChannelReplyMessage({
+        channelId: event.channel_id,
+        content: `*(${match.character.name} couldn't reply right now: ${shortErr})*`,
+        replyToMessageId: event.id,
+        botToken,
+      });
+    }
+
+    throw err;
+  }
 }

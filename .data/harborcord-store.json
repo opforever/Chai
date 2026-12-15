@@ -86,13 +86,14 @@
       "guild_id": "guild-summon-1",
       "webhook_id": "wh-1",
       "webhook_token": "wh-tok-1",
-      "active_character_id": "38cb44ee-d1bb-4709-8332-3b8ec9774c06",
+      "active_character_id": "297d1e53-fa49-484c-82ba-6b334fcae180",
       "created_at": "2026-12-15T10:33:58.810Z",
-      "updated_at": "2026-12-15T10:35:32.713Z"
+      "updated_at": "2026-12-15T11:00:16.237Z"
     }
   ],
   "webhookMessages": [],
   "memoryStates": [],
   "memoryMessages": [],
-  "memoryFacts": []
+  "memoryFacts": [],
+  "activityLogs": []
 }

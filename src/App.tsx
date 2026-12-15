@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Bot, LogOut, Menu, MessageSquare, Plus, Server, Users, X } from 'lucide-react';
+import { Activity, Bot, LogOut, Menu, MessageSquare, Plus, Server, Users, X } from 'lucide-react';
 import type { Character } from './core/types';
 import { AuthGate } from './components/AuthGate';
 import { CharacterInspectModal } from './components/CharacterInspectModal';
@@ -9,10 +9,11 @@ import {
   type DiscordGuildOption,
 } from './components/CharacterWizardModal';
 import { DeployIntegrationsView } from './components/DeployIntegrationsView';
+import { LogsGatewayView } from './components/LogsGatewayView';
 import { SimulatorMemoryView } from './components/SimulatorMemoryView';
 import { apiFetch, setAuthToken, setOnUnauthorized } from './lib/apiClient';
 
-type ActiveTab = 'characters' | 'simulator' | 'deploy';
+type ActiveTab = 'characters' | 'simulator' | 'logs' | 'deploy';
 
 export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
@@ -189,12 +190,14 @@ export default function App() {
   }> = [
     { id: 'characters', label: 'Characters', icon: Users },
     { id: 'simulator', label: 'Simulator & Memory', icon: MessageSquare },
+    { id: 'logs', label: 'Logs & Gateway', icon: Activity },
     { id: 'deploy', label: 'Vercel & Supabase', icon: Server },
   ];
 
   const pageTitles: Record<ActiveTab, string> = {
     characters: 'Character Studio',
     simulator: 'Simulator & Memory',
+    logs: 'Logs & Live Gateway',
     deploy: 'Deploy & Setup',
   };
 
@@ -351,6 +354,8 @@ export default function App() {
               onEditCharacter={handleOpenEdit}
             />
           )}
+
+          {activeTab === 'logs' && <LogsGatewayView />}
 
           {activeTab === 'deploy' && <DeployIntegrationsView />}
         </main>
