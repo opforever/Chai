@@ -31,25 +31,41 @@ export const SLASH_COMMANDS_PAYLOAD = [
             name: 'name',
             description: 'Name of the character to summon',
             required: true,
+            autocomplete: true,
           },
         ],
       },
       {
         type: 1,
         name: 'chat',
-        description: 'Send a prompt to a character or open the dashboard chat studio',
+        description: 'Send a prompt to a character or open a Reply modal',
         options: [
           {
             type: 3,
             name: 'name',
             description: 'Character name',
             required: true,
+            autocomplete: true,
           },
           {
             type: 3,
             name: 'message',
             description: 'Optional opening message to send right now',
             required: false,
+          },
+        ],
+      },
+      {
+        type: 1,
+        name: 'info',
+        description: 'View a character card, traits, lore, and memory limits',
+        options: [
+          {
+            type: 3,
+            name: 'name',
+            description: 'Character name',
+            required: true,
+            autocomplete: true,
           },
         ],
       },
@@ -63,6 +79,7 @@ export const SLASH_COMMANDS_PAYLOAD = [
             name: 'name',
             description: 'Character name',
             required: true,
+            autocomplete: true,
           },
           {
             type: 3,
@@ -86,12 +103,88 @@ export const SLASH_COMMANDS_PAYLOAD = [
             name: 'name',
             description: 'Character name to delete',
             required: true,
+            autocomplete: true,
           },
         ],
       },
     ],
   },
+  {
+    name: 'talk',
+    description: 'Quickly talk to the active channel character (or pick another)',
+    options: [
+      {
+        type: 3,
+        name: 'message',
+        description: 'What you want to say',
+        required: true,
+      },
+      {
+        type: 3,
+        name: 'character',
+        description: 'Optional character name (defaults to the summoned channel character)',
+        required: false,
+        autocomplete: true,
+      },
+    ],
+  },
+  {
+    type: 3, // MESSAGE Context Menu (Apps -> Reply to Character)
+    name: 'Reply to Character',
+  },
 ];
+
+export function getPublicAppBaseUrl(): string | null {
+  const explicit = (process.env.APP_URL || '').trim();
+  if (explicit && /^https?:\/\//i.test(explicit)) {
+    return explicit.replace(/\/+$/, '');
+  }
+  const prodHost = (process.env.VERCEL_PROJECT_PRODUCTION_URL || '').trim();
+  if (prodHost) return `https://${prodHost.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+  const vercelHost = (process.env.VERCEL_URL || '').trim();
+  if (vercelHost) return `https://${vercelHost.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+  return null;
+}
+
+export function resolveDiscordAvatarUrl(
+  characterId: string,
+  avatarUrl: string | null | undefined
+): string | null {
+  if (!avatarUrl) return null;
+  const trimmed = avatarUrl.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('data:image/') || trimmed.startsWith('/src/assets/images/')) {
+    const base = getPublicAppBaseUrl();
+    return base ? `${base}/api/characters/${characterId}/avatar` : null;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
+export function buildCharacterMessageComponents(
+  characterId: string,
+  continueUrl?: string
+) {
+  const buttons: unknown[] = [
+    {
+      type: 2,
+      style: 1,
+      label: 'Reply',
+      custom_id: `char_reply:${characterId}`,
+    },
+  ];
+  if (continueUrl) {
+    buttons.push({
+      type: 2,
+      style: 5,
+      label: 'Continue setup',
+      url: continueUrl,
+    });
+  }
+  return [{ type: 1, components: buttons }];
+}
 
 async function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -299,8 +392,9 @@ export async function sendCharacterWebhookMessage(params: {
     content: params.content.slice(0, 2000),
     allowed_mentions: { parse: ['users', 'roles'] },
   };
-  if (params.avatarUrl && /^https?:\/\//i.test(params.avatarUrl)) {
-    payload.avatar_url = params.avatarUrl;
+  const resolvedAvatar = resolveDiscordAvatarUrl(params.characterId, params.avatarUrl);
+  if (resolvedAvatar) {
+    payload.avatar_url = resolvedAvatar;
   }
   if (params.components && params.components.length > 0) {
     payload.components = params.components;

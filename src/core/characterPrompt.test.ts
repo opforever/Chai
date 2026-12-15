@@ -77,6 +77,14 @@ test('resolveCharacterFromMessage matches direct reply, role mention, @name, and
   });
   assert.equal(byBot?.character.id, 'c-1');
   assert.equal(byBot?.matchType, 'bot_mention');
+
+  const explicitOverridesReply = resolveCharacterFromMessage({
+    content: '@Atlas back me up here',
+    characters: list,
+    repliedCharacterId: 'c-2',
+  });
+  assert.equal(explicitOverridesReply?.character.id, 'c-1');
+  assert.equal(explicitOverridesReply?.matchType, 'name_mention');
 });
 
 test('buildCharacterSystemPrompt respects NSFW flag and word cap', () => {

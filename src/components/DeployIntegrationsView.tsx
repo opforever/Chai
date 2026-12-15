@@ -213,7 +213,7 @@ export function DeployIntegrationsView() {
               htmlFor="discord-guild-id"
               className="block text-xs font-medium text-slate-300"
             >
-              Register Slash Commands (/character create, list, summon, chat, memory, delete)
+              Register Commands (<code className="text-slate-200">/talk</code>, <code className="text-slate-200">/character ...</code>, autocomplete &amp; Right-Click <code className="text-slate-200">Reply to Character</code>)
             </label>
             <div className="flex items-center gap-2">
               <input
@@ -239,19 +239,22 @@ export function DeployIntegrationsView() {
 
           <div className="pt-3 border-t border-slate-800 space-y-2 text-xs text-slate-400 leading-relaxed">
             <p className="font-medium text-slate-200">
-              Zero VPS / Zero Render Required
+              100% Vercel Serverless + Optional Zero-VPS Gateway
             </p>
             <p>
-              Character creation, summoning, memory inspection,{' '}
-              <code className="text-slate-300">/character chat</code>, and the{' '}
-              <strong className="text-slate-200">Reply</strong> button on every character message
-              all run 100% on Vercel Serverless with no external server.
+              <code className="text-slate-300">/talk</code>,{' '}
+              <code className="text-slate-300">/character create|summon|chat|info|memory|list</code>,
+              the <strong className="text-slate-200">Reply</strong> button on every message, and{' '}
+              <strong className="text-slate-200">Apps → Reply to Character</strong> all run 100%
+              on Vercel with zero external server.
             </p>
             <p className="text-[11px] text-slate-500">
-              Discord only sends passive plain-text <code className="text-slate-400">@Character</code>{' '}
-              mentions over a WebSocket Gateway—so on pure Vercel, users talk via the{' '}
-              <strong className="text-slate-400">Reply</strong> button or{' '}
-              <code className="text-slate-400">/character chat</code>.
+              For passive plain-text <code className="text-slate-400">@Character</code> mentions &amp;
+              message-reply triggers, deploy either{' '}
+              <code className="text-slate-400">cloudflare-gateway/</code> (serverless Durable
+              Objects, no VPS) or enable{' '}
+              <strong className="text-slate-400">Message Content Intent</strong> in Discord
+              Developer Portal → Bot for Render (<code className="text-slate-400">npm run gateway</code>).
             </p>
           </div>
         </section>

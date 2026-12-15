@@ -91,7 +91,10 @@ export async function consolidateScopeMemory(
       maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
     });
 
-    await archiveMemoryMessages(toEvict.map((m) => m.id));
+    await archiveMemoryMessages(
+      toEvict.map((m) => m.id),
+      { characterId, scopeKey }
+    );
     updatedState = await upsertMemoryState({
       ...state,
       rolling_summary: nextSummary,
@@ -117,7 +120,7 @@ export interface ChatTurnResult {
     completion_tokens: number;
     total_tokens: number;
   };
-  snapshot: MemorySnapshot;
+  snapshot?: MemorySnapshot;
 }
 
 export async function chatWithCharacter(params: {
@@ -128,6 +131,13 @@ export async function chatWithCharacter(params: {
   content: string;
   discordMessageId?: string | null;
   replyToId?: string | null;
+  skipSnapshot?: boolean;
+  onReplyReady?: (info: {
+    reply: string;
+    model: string;
+    latencyMs: number;
+    usage: ChatTurnResult['usage'];
+  }) => Promise<void> | void;
 }): Promise<ChatTurnResult> {
   const character = await getCharacter(params.characterId);
   if (!character) {
@@ -168,6 +178,16 @@ export async function chatWithCharacter(params: {
   );
   const boundedReply = enforceWordLimit(completion.content, character.answer_length);
 
+  // Deliver reply immediately to caller (e.g. Discord webhook) before background compaction/extraction
+  if (params.onReplyReady) {
+    await params.onReplyReady({
+      reply: boundedReply,
+      model: completion.model,
+      latencyMs: completion.latencyMs,
+      usage: completion.usage,
+    });
+  }
+
   // Persist user turn and assistant turn
   const userMsg = await appendMemoryMessage({
     character_id: character.id,
@@ -195,34 +215,48 @@ export async function chatWithCharacter(params: {
   const nextActive = [...activeMessages, userMsg, assistantMsg];
   const trimAfterTurn = trimWorkingWindow(nextActive, DEFAULT_MEMORY_CONFIG);
 
-  let nextSummary = state.rolling_summary;
-  let lastConsolidated = state.last_consolidated_at;
+  // Run Tier 2 rolling summary compaction and Tier 3 fact extraction in parallel
+  const compactionPromise =
+    trimAfterTurn.evicted.length > 0
+      ? consolidateMemoryWithLLM({
+          existingSummary: state.rolling_summary,
+          evictedMessages: trimAfterTurn.evicted,
+          characterName: character.name,
+          maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
+        })
+      : Promise.resolve(state.rolling_summary);
 
-  if (trimAfterTurn.evicted.length > 0) {
-    nextSummary = await consolidateMemoryWithLLM({
-      existingSummary: state.rolling_summary,
-      evictedMessages: trimAfterTurn.evicted,
-      characterName: character.name,
-      maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
-    });
-    await archiveMemoryMessages(trimAfterTurn.evicted.map((m) => m.id));
-    lastConsolidated = new Date().toISOString();
-  }
-
-  await upsertMemoryState({
-    ...state,
-    rolling_summary: nextSummary,
-    total_turns: state.total_turns + 1,
-    last_consolidated_at: lastConsolidated,
-  });
-
-  // Extract durable facts (Tier 3) and enforce storage ceiling
-  const extracted = await extractDurableFactsWithLLM({
+  const extractionPromise = extractDurableFactsWithLLM({
     userMessage: cleanInput,
     assistantReply: boundedReply,
     authorName: params.authorName,
     characterName: character.name,
   });
+
+  const [nextSummary, extracted] = await Promise.all([
+    compactionPromise,
+    extractionPromise,
+  ]);
+
+  const didCompact = trimAfterTurn.evicted.length > 0;
+  const lastConsolidated = didCompact
+    ? new Date().toISOString()
+    : state.last_consolidated_at;
+
+  await Promise.all([
+    didCompact
+      ? archiveMemoryMessages(
+          trimAfterTurn.evicted.map((m) => m.id),
+          { characterId: character.id, scopeKey: params.scopeKey }
+        )
+      : Promise.resolve(),
+    upsertMemoryState({
+      ...state,
+      rolling_summary: nextSummary,
+      total_turns: state.total_turns + 1,
+      last_consolidated_at: lastConsolidated,
+    }),
+  ]);
 
   if (extracted.length > 0) {
     await addMemoryFacts(character.id, params.scopeKey, extracted);
@@ -236,7 +270,10 @@ export async function chatWithCharacter(params: {
     }
   }
 
-  const snapshot = (await getMemorySnapshot(character.id, params.scopeKey))!;
+  const snapshot = params.skipSnapshot
+    ? undefined
+    : (await getMemorySnapshot(character.id, params.scopeKey)) ?? undefined;
+
   return {
     reply: boundedReply,
     model: completion.model,

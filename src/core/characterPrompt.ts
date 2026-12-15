@@ -125,19 +125,7 @@ export function resolveCharacterFromMessage(params: {
 
   if (characters.length === 0) return null;
 
-  // 1. Direct reply to character webhook message
-  if (repliedCharacterId) {
-    const match = characters.find((c) => c.id === repliedCharacterId);
-    if (match) {
-      return {
-        character: match,
-        cleanedContent: stripMentions(content, match, botUserId),
-        matchType: 'reply',
-      };
-    }
-  }
-
-  // 2. Role mention (<@&roleId>)
+  // 1. Explicit Role mention (<@&roleId>) takes precedence over passive reply target
   for (const char of characters) {
     if (char.discord_role_id && content.includes(`<@&${char.discord_role_id}>`)) {
       return {
@@ -148,7 +136,7 @@ export function resolveCharacterFromMessage(params: {
     }
   }
 
-  // 3. Explicit @CharacterName mention (longer names checked first to avoid prefix collision)
+  // 2. Explicit @CharacterName mention (longer names checked first to avoid prefix collision)
   const sortedByNameLen = [...characters].sort(
     (a, b) => b.name.length - a.name.length
   );
@@ -160,6 +148,18 @@ export function resolveCharacterFromMessage(params: {
         character: char,
         cleanedContent: stripMentions(content, char, botUserId),
         matchType: 'name_mention',
+      };
+    }
+  }
+
+  // 3. Direct reply to character webhook message
+  if (repliedCharacterId) {
+    const match = characters.find((c) => c.id === repliedCharacterId);
+    if (match) {
+      return {
+        character: match,
+        cleanedContent: stripMentions(content, match, botUserId),
+        matchType: 'reply',
       };
     }
   }

@@ -13,7 +13,7 @@ import type {
   MemoryState,
   WebhookMessageRecord,
 } from '../core/types.js';
-import { estimateTokens } from '../core/memoryEngine.js';
+import { estimateTokens, isNearDuplicateFact } from '../core/memoryEngine.js';
 
 export type StorageMode = 'supabase' | 'local-file' | 'memory';
 
@@ -441,6 +441,43 @@ export async function deleteCharacter(id: string): Promise<boolean> {
   return store.characters.length < before;
 }
 
+export async function seedStarterCharacters(): Promise<{
+  inserted: Character[];
+  total: number;
+}> {
+  const existing = await listCharacters();
+  const existingNames = new Set(existing.map((c) => c.name.trim().toLowerCase()));
+  const missing = DEFAULT_SEED_CHARACTERS.filter(
+    (s) => !existingNames.has(s.name.trim().toLowerCase())
+  );
+
+  if (missing.length === 0) {
+    return { inserted: [], total: existing.length };
+  }
+
+  if (getStorageMode() === 'supabase') {
+    const { data, error } = await getSupabase()
+      .from('characters')
+      .upsert(missing, { onConflict: 'id' })
+      .select('*');
+    if (error) throw new Error(error.message);
+    const inserted = (data ?? []) as Character[];
+    return { inserted, total: existing.length + inserted.length };
+  }
+
+  const store = readLocalStore();
+  store.characters.push(...missing);
+  writeLocalStore(store);
+  return { inserted: missing, total: store.characters.length };
+}
+
+export function getSeedAvatarPathForCharacter(char: Character): string | null {
+  const candidate = char.avatar_url || DEFAULT_SEED_CHARACTERS.find((s) => s.id === char.id)?.avatar_url || null;
+  if (!candidate || !candidate.startsWith('/src/assets/images/')) return null;
+  const filename = path.basename(candidate);
+  return path.resolve(process.cwd(), 'src', 'assets', 'images', filename);
+}
+
 // ---------------------------------------------------------------------------
 // 2-Page Character Drafts
 // ---------------------------------------------------------------------------
@@ -742,7 +779,12 @@ export async function appendMemoryMessage(
   return row;
 }
 
-export async function archiveMemoryMessages(messageIds: string[]): Promise<void> {
+const MAX_ARCHIVED_MESSAGES_PER_SCOPE = 30;
+
+export async function archiveMemoryMessages(
+  messageIds: string[],
+  scopeContext?: { characterId: string; scopeKey: string }
+): Promise<void> {
   if (messageIds.length === 0) return;
 
   if (getStorageMode() === 'supabase') {
@@ -751,6 +793,23 @@ export async function archiveMemoryMessages(messageIds: string[]): Promise<void>
       .update({ is_archived: true })
       .in('id', messageIds);
     if (error) throw new Error(error.message);
+
+    // Prune older archived messages beyond MAX_ARCHIVED_MESSAGES_PER_SCOPE so DB stays bounded
+    if (scopeContext) {
+      const { data: archived } = await getSupabase()
+        .from('memory_messages')
+        .select('id')
+        .eq('character_id', scopeContext.characterId)
+        .eq('scope_key', scopeContext.scopeKey)
+        .eq('is_archived', true)
+        .order('created_at', { ascending: false })
+        .range(MAX_ARCHIVED_MESSAGES_PER_SCOPE, MAX_ARCHIVED_MESSAGES_PER_SCOPE + 100);
+
+      const staleIds = ((archived ?? []) as Array<{ id: string }>).map((r) => r.id);
+      if (staleIds.length > 0) {
+        await getSupabase().from('memory_messages').delete().in('id', staleIds);
+      }
+    }
     return;
   }
 
@@ -759,6 +818,25 @@ export async function archiveMemoryMessages(messageIds: string[]): Promise<void>
   store.memoryMessages = store.memoryMessages.map((m) =>
     idSet.has(m.id) ? { ...m, is_archived: true } : m
   );
+
+  if (scopeContext) {
+    const scopeArchived = store.memoryMessages
+      .filter(
+        (m) =>
+          m.character_id === scopeContext.characterId &&
+          m.scope_key === scopeContext.scopeKey &&
+          m.is_archived
+      )
+      .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+
+    if (scopeArchived.length > MAX_ARCHIVED_MESSAGES_PER_SCOPE) {
+      const pruneIds = new Set(
+        scopeArchived.slice(MAX_ARCHIVED_MESSAGES_PER_SCOPE).map((m) => m.id)
+      );
+      store.memoryMessages = store.memoryMessages.filter((m) => !pruneIds.has(m.id));
+    }
+  }
+
   writeLocalStore(store);
 }
 
@@ -790,28 +868,28 @@ export async function addMemoryFacts(
 ): Promise<MemoryFact[]> {
   if (facts.length === 0) return [];
   const existing = await listMemoryFacts(characterId, scopeKey);
-  const existingNormalized = new Set(
-    existing.map((f) => f.fact_text.trim().toLowerCase())
-  );
+  const seenTexts = existing.map((f) => f.fact_text);
 
   const now = new Date().toISOString();
-  const toInsert: MemoryFact[] = facts
-    .filter((f) => {
-      const clean = f.fact_text.trim().toLowerCase();
-      return clean.length >= 6 && !existingNormalized.has(clean);
-    })
-    .map((f) => ({
+  const toInsert: MemoryFact[] = [];
+  for (const f of facts) {
+    const trimmed = f.fact_text.trim().slice(0, 220);
+    if (trimmed.length < 6) continue;
+    if (isNearDuplicateFact(trimmed, seenTexts)) continue;
+    seenTexts.push(trimmed);
+    toInsert.push({
       id: crypto.randomUUID(),
       character_id: characterId,
       scope_key: scopeKey,
-      fact_text: f.fact_text.trim().slice(0, 220),
+      fact_text: trimmed,
       category: f.category,
       importance: Math.max(1, Math.min(10, Math.round(f.importance))),
-      token_count: estimateTokens(f.fact_text.trim()),
+      token_count: estimateTokens(trimmed),
       access_count: 1,
       last_accessed_at: now,
       created_at: now,
-    }));
+    });
+  }
 
   if (toInsert.length === 0) return [];
 
@@ -850,18 +928,20 @@ export async function touchFactsAccessed(factIds: string[]): Promise<void> {
   const now = new Date().toISOString();
 
   if (getStorageMode() === 'supabase') {
-    for (const id of factIds) {
-      const { data } = await getSupabase()
-        .from('memory_facts')
-        .select('access_count')
-        .eq('id', id)
-        .maybeSingle();
-      const current = (data as { access_count: number } | null)?.access_count ?? 1;
-      await getSupabase()
-        .from('memory_facts')
-        .update({ access_count: current + 1, last_accessed_at: now })
-        .eq('id', id);
-    }
+    const { data } = await getSupabase()
+      .from('memory_facts')
+      .select('id, access_count')
+      .in('id', factIds);
+
+    const rows = (data ?? []) as Array<{ id: string; access_count: number }>;
+    await Promise.all(
+      rows.map((row) =>
+        getSupabase()
+          .from('memory_facts')
+          .update({ access_count: (row.access_count ?? 1) + 1, last_accessed_at: now })
+          .eq('id', row.id)
+      )
+    );
     return;
   }
 

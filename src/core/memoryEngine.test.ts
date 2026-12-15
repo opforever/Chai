@@ -6,6 +6,7 @@ import {
   DEFAULT_MEMORY_CONFIG,
   estimateTokens,
   evictExcessFacts,
+  isNearDuplicateFact,
   selectRelevantFacts,
   trimWorkingWindow,
 } from './memoryEngine';
@@ -60,6 +61,17 @@ test('trimWorkingWindow never exceeds maxWorkingMessages or maxWorkingTokens', (
   assert.equal(result.kept[result.kept.length - 1].id, 'm-24');
 });
 
+test('trimWorkingWindow returns empty kept window when working budget is too small', () => {
+  const messages = [makeMsg(1, 'Hello there!')];
+  const result = trimWorkingWindow(messages, {
+    ...DEFAULT_MEMORY_CONFIG,
+    maxWorkingTokens: 6,
+  });
+  assert.equal(result.kept.length, 0);
+  assert.equal(result.evicted.length, 1);
+  assert.equal(result.keptTokens, 0);
+});
+
 test('compactSummaryFallback strictly enforces maxSummaryTokens', () => {
   const evicted = Array.from({ length: 15 }, (_, i) =>
     makeMsg(i, `Detailed conversation point number ${i} about dragon lore and silver swords`)
@@ -85,6 +97,22 @@ test('selectRelevantFacts prioritizes overlapping query keywords and respects to
 
   assert.ok(selected.length <= 2);
   assert.ok(selected.some((f) => f.id === 'f-1'));
+});
+
+test('isNearDuplicateFact catches exact, substring, and paraphrased high-overlap facts', () => {
+  const existing = ['User prefers spicy miso ramen on rainy nights'];
+  assert.equal(
+    isNearDuplicateFact('User prefers spicy miso ramen on rainy nights', existing),
+    true
+  );
+  assert.equal(
+    isNearDuplicateFact('The user prefers spicy miso ramen on rainy nights!', existing),
+    true
+  );
+  assert.equal(
+    isNearDuplicateFact('User lives in Seattle and builds Discord bots', existing),
+    false
+  );
 });
 
 test('evictExcessFacts bounds stored facts to maxStoredFacts', () => {
@@ -124,4 +152,30 @@ test('assemblePromptContext guarantees total input tokens <= maxTotalInputTokens
   assert.equal(assembled.budget.wasTrimmed, true);
   assert.equal(assembled.messages[0].role, 'system');
   assert.equal(assembled.messages[assembled.messages.length - 1].role, 'user');
+});
+
+test('assemblePromptContext never overflows even with a tight custom maxTotalInputTokens ceiling', () => {
+  const tightConfig = {
+    ...DEFAULT_MEMORY_CONFIG,
+    maxTotalInputTokens: 600,
+    maxSummaryTokens: 200,
+    maxFactsTokens: 150,
+    maxWorkingTokens: 400,
+  };
+  const assembled = assemblePromptContext({
+    systemPrompt: 'You are Kaelen Voss. '.repeat(80),
+    rollingSummary: 'Earlier mission details '.repeat(60),
+    facts: [makeFact(1, 'User trusts Kaelen with the encrypted relay key', 9)],
+    workingMessages: [makeMsg(1, 'This window message should drop or fit strictly inside budget.')],
+    currentUserMessage: {
+      authorName: 'husSON',
+      content: 'Status report on the orbital relay please? '.repeat(12),
+    },
+    config: tightConfig,
+  });
+
+  assert.ok(
+    assembled.budget.totalTokens <= tightConfig.maxTotalInputTokens,
+    `Expected ${assembled.budget.totalTokens} <= ${tightConfig.maxTotalInputTokens}`
+  );
 });

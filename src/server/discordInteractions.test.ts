@@ -171,6 +171,67 @@ test('Discord 2-page character creation flow persists draft, opens page 2, and s
   assert.equal(pending.length, 1);
   await Promise.allSettled(pending);
 
+  // 8. Autocomplete returns matching characters
+  const autoRes = await handleDiscordInteraction({
+    id: 'int-7',
+    type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND_AUTOCOMPLETE,
+    token: 'tok-7',
+    guild_id: 'guild-test',
+    channel_id: 'chan-test',
+    data: {
+      name: 'talk',
+      options: [{ name: 'character', type: 3, value: 'TestBot', focused: true }],
+    },
+  });
+  assert.equal(autoRes.type, DISCORD_RESPONSE_TYPE.APPLICATION_COMMAND_AUTOCOMPLETE_RESULT);
+  const autoChoices = (autoRes.data as { choices: Array<{ name: string; value: string }> }).choices;
+  assert.ok(autoChoices.some((c) => c.value === 'TestBotChar'));
+
+  // 9. /character info shows character details + Reply button
+  const infoRes = await handleDiscordInteraction({
+    id: 'int-8',
+    type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+    token: 'tok-8',
+    guild_id: 'guild-test',
+    channel_id: 'chan-test',
+    member: { user: { id: 'user-99', username: 'husSON' } },
+    data: {
+      name: 'character',
+      options: [{ name: 'info', type: 1, options: [{ name: 'name', type: 3, value: 'TestBotChar' }] }],
+    },
+  });
+  assert.equal(infoRes.type, DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE);
+  assert.match((infoRes.data as { content: string }).content, /TestBotChar/);
+
+  // 10. Message Context Menu ("Reply to Character") opens Talk-to modal for target character
+  const ctxRes = await handleDiscordInteraction({
+    id: 'int-9',
+    type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+    token: 'tok-9',
+    guild_id: 'guild-test',
+    channel_id: 'chan-test',
+    member: { user: { id: 'user-99', username: 'husSON' } },
+    data: {
+      name: 'Reply to Character',
+      type: 3,
+      target_id: 'msg-999',
+      resolved: {
+        messages: {
+          'msg-999': {
+            id: 'msg-999',
+            content: 'Hello from TestBotChar',
+            author: { id: 'wh-1', username: 'TestBotChar', bot: true },
+          },
+        },
+      },
+    },
+  });
+  assert.equal(ctxRes.type, DISCORD_RESPONSE_TYPE.MODAL);
+  assert.equal(
+    (ctxRes.data as { custom_id: string }).custom_id,
+    `char_reply_submit:${found.id}`
+  );
+
   // Clean up test character
   await deleteCharacter(found.id);
 });

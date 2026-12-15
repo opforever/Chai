@@ -73,6 +73,7 @@ export function SimulatorMemoryView({
   const [snapshot, setSnapshot] = useState<MemorySnapshot | null>(null);
   const [loadingMemory, setLoadingMemory] = useState(false);
   const [compacting, setCompacting] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
   const [newFactText, setNewFactText] = useState('');
   const [newFactCategory, setNewFactCategory] = useState<FactCategory>('preference');
 
@@ -147,16 +148,21 @@ export function SimulatorMemoryView({
   const refreshMemory = async (charId: string, scope = activeScope) => {
     setLoadingMemory(true);
     try {
-      const [scopesRes, snapRes] = await Promise.all([
-        apiFetch(`/api/memory/${charId}/scopes`),
-        apiFetch(`/api/memory/${charId}?scopeKey=${encodeURIComponent(scope)}`),
-      ]);
+      const scopesRes = await apiFetch(`/api/memory/${charId}/scopes`);
+      let effectiveScope = scope;
       if (scopesRes.ok) {
         const sData = await scopesRes.json();
         if (Array.isArray(sData.scopes) && sData.scopes.length > 0) {
           setAvailableScopes(sData.scopes);
+          if (!sData.scopes.includes(scope)) {
+            effectiveScope = SCOPE_KEY;
+            setActiveScope(SCOPE_KEY);
+          }
         }
       }
+      const snapRes = await apiFetch(
+        `/api/memory/${charId}?scopeKey=${encodeURIComponent(effectiveScope)}`
+      );
       if (snapRes.ok) {
         const data = (await snapRes.json()) as MemorySnapshot;
         setSnapshot(data);
@@ -169,6 +175,7 @@ export function SimulatorMemoryView({
   };
 
   useEffect(() => {
+    setConfirmingClear(false);
     if (activeCharacter) {
       void refreshMemory(activeCharacter.id, activeScope);
     } else {
@@ -645,14 +652,36 @@ export function SimulatorMemoryView({
               <RefreshCw className={`w-3.5 h-3.5 ${compacting ? 'animate-spin' : ''}`} />
               Compact
             </button>
-            <button
-              type="button"
-              onClick={handleClearMemory}
-              aria-label={`Clear memory for ${activeCharacter.name}`}
-              className="p-1.5 rounded-lg bg-slate-800 hover:bg-red-950 text-slate-400 hover:text-red-300 transition-colors"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+            {confirmingClear ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    setConfirmingClear(false);
+                    await handleClearMemory();
+                  }}
+                  className="px-2 py-1 rounded bg-red-600 hover:bg-red-500 text-xs font-medium text-white"
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingClear(false)}
+                  className="px-2 py-1 rounded text-xs text-slate-400 hover:text-slate-200"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmingClear(true)}
+                aria-label={`Clear memory for ${activeCharacter.name}`}
+                className="p-1.5 rounded-lg bg-slate-800 hover:bg-red-950 text-slate-400 hover:text-red-300 transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         </div>
 

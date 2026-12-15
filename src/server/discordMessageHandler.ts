@@ -5,6 +5,7 @@ import {
   listCharacters,
 } from './db.js';
 import {
+  buildCharacterMessageComponents,
   sendChannelReplyMessage,
   sendCharacterWebhookMessage,
   triggerChannelTyping,
@@ -25,15 +26,34 @@ export interface DiscordGatewayMessageEvent {
   webhook_id?: string | null;
   referenced_message?: {
     id: string;
+    content?: string;
     webhook_id?: string | null;
     author?: { id: string; username: string; bot?: boolean };
   } | null;
   bot_user_id?: string | null;
 }
 
+const recentMessageIds = new Map<string, number>();
+const DEDUPE_TTL_MS = 30_000;
+
+function isDuplicateEvent(messageId: string): boolean {
+  const now = Date.now();
+  const seenAt = recentMessageIds.get(messageId);
+  if (seenAt && now - seenAt < DEDUPE_TTL_MS) {
+    return true;
+  }
+  recentMessageIds.set(messageId, now);
+  if (recentMessageIds.size > 400) {
+    for (const [id, ts] of recentMessageIds) {
+      if (now - ts >= DEDUPE_TTL_MS) recentMessageIds.delete(id);
+    }
+  }
+  return false;
+}
+
 /**
- * Processes a Discord MESSAGE_CREATE event (from either the built-in Gateway or
- * the Vercel HTTP Bridge /api/discord/message-event) for replies and @mentions.
+ * Processes a Discord MESSAGE_CREATE event (from the Gateway worker or
+ * Vercel relay /api/discord/message-event) for replies and @mentions.
  */
 export async function handleDiscordMessageEvent(
   event: DiscordGatewayMessageEvent
@@ -46,6 +66,9 @@ export async function handleDiscordMessageEvent(
 }> {
   if (!event.content || event.author.bot || event.webhook_id) {
     return { handled: false, reason: 'ignored_bot_or_empty' };
+  }
+  if (event.id && isDuplicateEvent(event.id)) {
+    return { handled: false, reason: 'duplicate_event' };
   }
 
   const characters = await listCharacters(event.guild_id ?? null);
@@ -83,37 +106,50 @@ export async function handleDiscordMessageEvent(
     void triggerChannelTyping(event.channel_id, botToken);
   }
 
+  // If user replied to another human while @mentioning a character, pass brief parent snippet
+  let effectiveContent = match.cleanedContent;
+  if (
+    !repliedCharacterId &&
+    event.referenced_message?.content &&
+    event.referenced_message.author?.username
+  ) {
+    const parentSnippet = event.referenced_message.content.replace(/\s+/g, ' ').slice(0, 180);
+    effectiveContent = `[Replying to ${event.referenced_message.author.username}: "${parentSnippet}"]\n${match.cleanedContent}`;
+  }
+
   const speakerName = event.author.global_name || event.author.username || 'User';
   const result = await chatWithCharacter({
     characterId: match.character.id,
     scopeKey: `channel:${event.channel_id}`,
     authorId: event.author.id,
     authorName: speakerName,
-    content: match.cleanedContent,
+    content: effectiveContent,
     discordMessageId: event.id,
     replyToId: event.referenced_message?.id ?? null,
-  });
-
-  if (botToken) {
-    const sent = await sendCharacterWebhookMessage({
-      channelId: event.channel_id,
-      guildId: event.guild_id ?? null,
-      characterId: match.character.id,
-      username: match.character.name,
-      avatarUrl: match.character.avatar_url,
-      content: result.reply,
-      botToken,
-    });
-
-    if (!sent) {
-      await sendChannelReplyMessage({
+    skipSnapshot: true,
+    onReplyReady: async ({ reply }) => {
+      if (!botToken) return;
+      const sent = await sendCharacterWebhookMessage({
         channelId: event.channel_id,
-        content: `**${match.character.name}:** ${result.reply}`,
-        replyToMessageId: event.id,
+        guildId: event.guild_id ?? null,
+        characterId: match.character.id,
+        username: match.character.name,
+        avatarUrl: match.character.avatar_url,
+        content: reply,
+        components: buildCharacterMessageComponents(match.character.id),
         botToken,
       });
-    }
-  }
+
+      if (!sent) {
+        await sendChannelReplyMessage({
+          channelId: event.channel_id,
+          content: `**${match.character.name}:** ${reply}`,
+          replyToMessageId: event.id,
+          botToken,
+        });
+      }
+    },
+  });
 
   return {
     handled: true,

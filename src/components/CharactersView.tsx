@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Eye, MessageSquare, Pencil, Plus, Search, Trash2 } from 'lucide-react';
+import { Eye, MessageSquare, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { ANSWER_LENGTH_LABELS } from '../core/characterPrompt';
 import type { Character } from '../core/types';
 import { CharacterAvatar } from './CharacterAvatar';
@@ -8,6 +8,7 @@ interface CharactersViewProps {
   characters: Character[];
   loading: boolean;
   onCreateNew: () => void;
+  onSeedStarter?: () => Promise<void>;
   onInspect: (char: Character) => void;
   onEdit: (char: Character) => void;
   onDelete: (char: Character) => void;
@@ -18,6 +19,7 @@ export function CharactersView({
   characters,
   loading,
   onCreateNew,
+  onSeedStarter,
   onInspect,
   onEdit,
   onDelete,
@@ -26,6 +28,7 @@ export function CharactersView({
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'sfw' | 'nsfw'>('all');
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
+  const [seeding, setSeeding] = useState(false);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -112,7 +115,7 @@ export function CharactersView({
             Create any custom AI character with its own appearance, personality traits, backstory,
             word limit, and persistent working memory.
           </p>
-          <div className="pt-2">
+          <div className="pt-2 flex flex-wrap items-center justify-center gap-3">
             <button
               type="button"
               onClick={onCreateNew}
@@ -121,6 +124,24 @@ export function CharactersView({
               <Plus className="w-4 h-4" />
               Create First Character
             </button>
+            {characters.length === 0 && onSeedStarter && (
+              <button
+                type="button"
+                disabled={seeding}
+                onClick={async () => {
+                  setSeeding(true);
+                  try {
+                    await onSeedStarter();
+                  } finally {
+                    setSeeding(false);
+                  }
+                }}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-sm font-medium text-slate-200 transition-colors"
+              >
+                <Sparkles className="w-4 h-4 text-indigo-400" />
+                {seeding ? 'Loading Starters...' : 'Load 3 Starter Characters'}
+              </button>
+            )}
           </div>
         </div>
       )}

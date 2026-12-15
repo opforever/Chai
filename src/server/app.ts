@@ -16,10 +16,12 @@ import {
   deleteCharacter,
   deleteMemoryFacts,
   getCharacter,
+  getSeedAvatarPathForCharacter,
   getStorageMode,
   listAllScopeMessages,
   listCharacters,
   listScopesForCharacter,
+  seedStarterCharacters,
   updateCharacter,
 } from './db.js';
 import {
@@ -172,11 +174,66 @@ export function createApiApp() {
     }
   });
 
+  // Public character portrait proxy (for Discord webhooks when avatar is base64 or bundled asset)
+  app.get('/api/characters/:id/avatar', async (req: Request, res: Response) => {
+    try {
+      const char = await getCharacter(String(req.params.id));
+      if (!char) {
+        res.status(404).end();
+        return;
+      }
+
+      if (char.avatar_url) {
+        const dataMatch = char.avatar_url.match(
+          /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,(.+)$/i
+        );
+        if (dataMatch) {
+          const mime = dataMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataMatch[1].toLowerCase();
+          const buf = Buffer.from(dataMatch[2], 'base64');
+          res.setHeader('Content-Type', mime);
+          res.setHeader('Cache-Control', 'public, max-age=3600');
+          res.send(buf);
+          return;
+        }
+      }
+
+      const seedPath = getSeedAvatarPathForCharacter(char);
+      if (seedPath) {
+        const fs = await import('node:fs');
+        if (fs.existsSync(seedPath)) {
+          res.setHeader('Content-Type', 'image/jpeg');
+          res.setHeader('Cache-Control', 'public, max-age=86400');
+          res.send(fs.readFileSync(seedPath));
+          return;
+        }
+      }
+
+      if (char.avatar_url && /^https?:\/\//i.test(char.avatar_url)) {
+        res.redirect(302, char.avatar_url);
+        return;
+      }
+
+      res.status(404).end();
+    } catch {
+      res.status(500).end();
+    }
+  });
+
   // Characters CRUD (protected)
   app.get('/api/characters', requireWebAdminAuth, async (_req: Request, res: Response) => {
     try {
       const characters = await listCharacters();
       res.json({ characters, storageMode: getStorageMode() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/characters/seed', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const result = await seedStarterCharacters();
+      const characters = await listCharacters();
+      res.json({ ok: true, insertedCount: result.inserted.length, characters });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }

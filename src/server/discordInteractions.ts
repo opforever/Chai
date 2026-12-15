@@ -3,8 +3,8 @@ import {
   DISCORD_MESSAGE_FLAG_EPHEMERAL,
   DISCORD_RESPONSE_TYPE,
 } from '../core/discordCrypto.js';
-import { formatSpawnGreeting } from '../core/characterPrompt.js';
-import type { AnswerLength, CharacterGender } from '../core/types.js';
+import { ANSWER_LENGTH_LABELS, formatSpawnGreeting } from '../core/characterPrompt.js';
+import type { AnswerLength, Character, CharacterGender } from '../core/types.js';
 import {
   clearCharacterMemory,
   createCharacter,
@@ -12,14 +12,18 @@ import {
   deleteCharacter,
   deleteCharacterDraft,
   findCharacterByName,
+  getChannelWebhook,
   getCharacter,
   getCharacterDraft,
+  getWebhookMessageCharacter,
   listCharacters,
 } from './db.js';
 import {
+  buildCharacterMessageComponents,
   createMentionableCharacterRole,
   deleteOriginalInteractionResponse,
   editOriginalInteractionResponse,
+  getPublicAppBaseUrl,
   sendCharacterWebhookMessage,
   triggerChannelTyping,
 } from './discordRest.js';
@@ -46,16 +50,33 @@ export interface DiscordInteractionPayload {
   data?: {
     id?: string;
     name?: string;
+    type?: number;
+    target_id?: string;
     custom_id?: string;
     options?: Array<{
       name: string;
       type: number;
       value?: string;
-      options?: Array<{ name: string; type: number; value?: string }>;
+      focused?: boolean;
+      options?: Array<{
+        name: string;
+        type: number;
+        value?: string;
+        focused?: boolean;
+      }>;
     }>;
     components?: DiscordModalNode[];
     resolved?: {
       attachments?: Record<string, { id: string; url: string; filename?: string }>;
+      messages?: Record<
+        string,
+        {
+          id: string;
+          content?: string;
+          webhook_id?: string;
+          author?: { id: string; username: string; bot?: boolean };
+        }
+      >;
     };
   };
 }
@@ -95,8 +116,29 @@ export function extractModalValues(
 }
 
 function getDashboardUrl(characterId?: string): string {
-  const base = (process.env.APP_URL || 'https://harborcord.vercel.app').replace(/\/+$/, '');
+  const base = getPublicAppBaseUrl() || 'https://harborcord.vercel.app';
   return characterId ? `${base}/?character=${characterId}` : base;
+}
+
+async function cacheDiscordAvatarUrl(url: string | null): Promise<string | null> {
+  if (!url || !/^https?:\/\//i.test(url)) return url;
+  // Ephemeral Discord modal FileUpload attachments expire after ~24h; inline small images into DB
+  if (!/discordapp\.(com|net)/i.test(url)) return url;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const res = await fetch(url, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return url;
+    const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (!/^image\/(png|jpeg|jpg|webp|gif)$/.test(contentType)) return url;
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength === 0 || buf.byteLength > 250_000) return url;
+    const mime = contentType === 'image/jpg' ? 'image/jpeg' : contentType;
+    return `data:${mime};base64,${buf.toString('base64')}`;
+  } catch {
+    return url;
+  }
 }
 
 function buildPage1Modal() {
@@ -258,24 +300,159 @@ function buildReplyModal(characterId: string, characterName: string) {
   };
 }
 
-function buildCharacterMessageComponents(characterId: string, continueUrl?: string) {
-  const buttons: unknown[] = [
-    {
-      type: 2,
-      style: 1,
-      label: 'Reply',
-      custom_id: `char_reply:${characterId}`,
-    },
-  ];
-  if (continueUrl) {
-    buttons.push({
-      type: 2,
-      style: 5,
-      label: 'Continue setup',
-      url: continueUrl,
-    });
+async function resolveActiveOrNamedCharacter(params: {
+  name?: string | null;
+  guildId: string | null;
+  channelId: string;
+}): Promise<Character | null> {
+  const cleaned = (params.name || '').trim();
+  if (cleaned) {
+    return findCharacterByName(cleaned, params.guildId);
   }
-  return [{ type: 1, components: buttons }];
+  const hook = params.channelId !== 'dm' ? await getChannelWebhook(params.channelId) : null;
+  if (hook?.active_character_id) {
+    const active = await getCharacter(hook.active_character_id);
+    if (active) return active;
+  }
+  const all = await listCharacters(params.guildId);
+  return all[0] ?? null;
+}
+
+async function runCharacterReplyInteraction(params: {
+  interaction: DiscordInteractionPayload;
+  char: Character;
+  channelId: string;
+  guildId: string | null;
+  userId: string;
+  username: string;
+  userMessage: string;
+  quoteUserMessage?: boolean;
+  scheduleBackground?: (task: Promise<void>) => void;
+}): Promise<Record<string, unknown>> {
+  const {
+    interaction,
+    char,
+    channelId,
+    guildId,
+    userId,
+    username,
+    userMessage,
+    quoteUserMessage = false,
+    scheduleBackground,
+  } = params;
+  const appId = interaction.application_id || process.env.DISCORD_APPLICATION_ID || '';
+
+  const deliverReply = async (replyText: string) => {
+    const botToken = process.env.DISCORD_BOT_TOKEN;
+    const formattedContent = quoteUserMessage
+      ? `> *${username}: ${userMessage.slice(0, 120)}*\n${replyText}`
+      : replyText;
+
+    if (botToken && channelId !== 'dm') {
+      const sent = await sendCharacterWebhookMessage({
+        channelId,
+        guildId,
+        characterId: char.id,
+        username: char.name,
+        avatarUrl: char.avatar_url,
+        content: formattedContent,
+        components: buildCharacterMessageComponents(char.id),
+        botToken,
+      });
+      if (sent && appId) {
+        await deleteOriginalInteractionResponse({
+          applicationId: appId,
+          interactionToken: interaction.token,
+        });
+        return;
+      }
+    }
+
+    if (appId) {
+      await editOriginalInteractionResponse({
+        applicationId: appId,
+        interactionToken: interaction.token,
+        content: `**${char.name}:** ${replyText}`,
+        components: buildCharacterMessageComponents(char.id),
+      });
+    }
+  };
+
+  if (scheduleBackground) {
+    const backgroundTask = (async () => {
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      if (botToken && channelId !== 'dm') {
+        void triggerChannelTyping(channelId, botToken);
+      }
+      try {
+        await chatWithCharacter({
+          characterId: char.id,
+          scopeKey: `channel:${channelId}`,
+          authorId: userId,
+          authorName: username,
+          content: userMessage,
+          skipSnapshot: true,
+          onReplyReady: async ({ reply }) => {
+            await deliverReply(reply);
+          },
+        });
+      } catch (err) {
+        if (appId) {
+          await editOriginalInteractionResponse({
+            applicationId: appId,
+            interactionToken: interaction.token,
+            content: `Could not reach **${char.name}**: ${(err as Error).message}`,
+          });
+        }
+      }
+    })();
+
+    scheduleBackground(backgroundTask);
+    return {
+      type: DISCORD_RESPONSE_TYPE.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
+      data: { flags: DISCORD_MESSAGE_FLAG_EPHEMERAL },
+    };
+  }
+
+  const result = await chatWithCharacter({
+    characterId: char.id,
+    scopeKey: `channel:${channelId}`,
+    authorId: userId,
+    authorName: username,
+    content: userMessage,
+    skipSnapshot: true,
+  });
+
+  const botToken = process.env.DISCORD_BOT_TOKEN;
+  if (botToken && channelId !== 'dm') {
+    await sendCharacterWebhookMessage({
+      channelId,
+      guildId,
+      characterId: char.id,
+      username: char.name,
+      avatarUrl: char.avatar_url,
+      content: quoteUserMessage
+        ? `> *${username}: ${userMessage.slice(0, 120)}*\n${result.reply}`
+        : result.reply,
+      components: buildCharacterMessageComponents(char.id),
+      botToken,
+    });
+    return {
+      type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+      data: {
+        content: `Sent to **${char.name}** (${result.latencyMs}ms).`,
+        flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+      },
+    };
+  }
+
+  return {
+    type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+    data: {
+      content: `**${char.name}:** ${result.reply}`,
+      components: buildCharacterMessageComponents(char.id),
+    },
+  };
 }
 
 export async function handleDiscordInteraction(
@@ -293,9 +470,109 @@ export async function handleDiscordInteraction(
   const guildId = interaction.guild_id ?? null;
   const channelId = interaction.channel_id ?? 'dm';
 
-  // 2. Slash Commands (/character ...)
+  // 2. Slash Command Autocomplete (/character ... name & /talk character)
+  if (interaction.type === DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND_AUTOCOMPLETE) {
+    const topOpts = interaction.data?.options ?? [];
+    const sub = topOpts.find((o) => o.type === 1);
+    const activeOpts = sub?.options ?? topOpts;
+    const focused = activeOpts.find((o) => o.focused);
+    const query = String(focused?.value ?? '').trim().toLowerCase();
+
+    const chars = await listCharacters(guildId);
+    const filtered = chars
+      .filter((c) => !query || c.name.toLowerCase().includes(query))
+      .slice(0, 25)
+      .map((c) => ({
+        name: `${c.name} (${c.gender}, ${c.answer_length})`.slice(0, 100),
+        value: c.name.slice(0, 100),
+      }));
+
+    return {
+      type: DISCORD_RESPONSE_TYPE.APPLICATION_COMMAND_AUTOCOMPLETE_RESULT,
+      data: { choices: filtered },
+    };
+  }
+
+  // 3. Slash Commands (/character ..., /talk) & Message Context Menu ("Reply to Character")
   if (interaction.type === DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND) {
     const commandName = interaction.data?.name;
+
+    // 3a. Message Context Menu: Apps -> Reply to Character (type 3)
+    if (interaction.data?.type === 3 || commandName === 'Reply to Character') {
+      const targetId = interaction.data?.target_id;
+      const targetMsg = targetId ? interaction.data?.resolved?.messages?.[targetId] : undefined;
+      let targetChar: Character | null = null;
+
+      if (targetId) {
+        const mappedId = await getWebhookMessageCharacter(targetId);
+        if (mappedId) {
+          targetChar = await getCharacter(mappedId);
+        }
+      }
+      if (!targetChar && targetMsg?.author?.username) {
+        targetChar = await findCharacterByName(targetMsg.author.username, guildId);
+      }
+      if (!targetChar) {
+        targetChar = await resolveActiveOrNamedCharacter({ guildId, channelId });
+      }
+      if (!targetChar) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: 'No character found yet. Create one with `/character create`!',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      return buildReplyModal(targetChar.id, targetChar.name);
+    }
+
+    // 3b. Top-level /talk command (fastest 1-step chat on pure Vercel)
+    if (commandName === 'talk') {
+      const opts = Object.fromEntries(
+        (interaction.data?.options ?? []).map((o) => [o.name, String(o.value ?? '')])
+      );
+      const userMessage = (opts.message || '').trim();
+      if (!userMessage) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: 'Please provide a message to send.',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      const char = await resolveActiveOrNamedCharacter({
+        name: opts.character,
+        guildId,
+        channelId,
+      });
+      if (!char) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: opts.character
+              ? `Character "${opts.character}" not found. Try \`/character list\`.`
+              : 'No character found yet. Create one with `/character create`!',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      return runCharacterReplyInteraction({
+        interaction,
+        char,
+        channelId,
+        guildId,
+        userId,
+        username,
+        userMessage,
+        quoteUserMessage: true,
+        scheduleBackground: options?.scheduleBackground,
+      });
+    }
+
     if (commandName !== 'character') {
       return {
         type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
@@ -340,6 +617,36 @@ export async function handleDiscordInteraction(
       };
     }
 
+    if (subName === 'info') {
+      const char = await findCharacterByName(subOpts.name || '', guildId);
+      if (!char) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: `Could not find character "${subOpts.name}". Try \`/character list\`.`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      const snap = await getMemorySnapshot(char.id, `channel:${channelId}`);
+      const b = snap?.budget;
+      return {
+        type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+        data: {
+          content:
+            `**${char.name}** · ${char.gender} · ${ANSWER_LENGTH_LABELS[char.answer_length]}${char.nsfw_enabled ? ' · Mature/NSFW' : ' · SFW'}\n` +
+            `• **Traits:** ${char.personality_traits.join(', ') || 'None'}\n` +
+            `• **Appearance:** ${char.appearance.slice(0, 220)}\n` +
+            `• **Backstory:** ${char.backstory.slice(0, 320)}\n` +
+            (b
+              ? `• **Channel Memory:** ${b.activeWorkingMessages}/${b.maxWorkingMessages} msgs · ${b.totalStoredFacts}/${b.maxStoredFacts} facts · ${b.totalTokens}/${b.maxTotalTokens} tok`
+              : ''),
+          components: buildCharacterMessageComponents(char.id, getDashboardUrl(char.id)),
+          flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+        },
+      };
+    }
+
     if (subName === 'summon') {
       const char = await findCharacterByName(subOpts.name || '', guildId);
       if (!char) {
@@ -369,7 +676,7 @@ export async function handleDiscordInteraction(
       return {
         type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
         data: {
-          content: `Summoned **${char.name}** to this channel. Click **Reply** on their message, use \`/character chat\`, or mention \`@${char.name}\`!`,
+          content: `Summoned **${char.name}** to this channel. Click **Reply** on their message, use \`/talk\`, or mention \`@${char.name}\`!`,
           flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
         },
       };
@@ -392,104 +699,17 @@ export async function handleDiscordInteraction(
         return buildReplyModal(char.id, char.name);
       }
 
-      const appId = interaction.application_id || process.env.DISCORD_APPLICATION_ID || '';
-      const runDeferredChat = async () => {
-        const botToken = process.env.DISCORD_BOT_TOKEN;
-        if (botToken && channelId !== 'dm') {
-          void triggerChannelTyping(channelId, botToken);
-        }
-        try {
-          const result = await chatWithCharacter({
-            characterId: char.id,
-            scopeKey: `channel:${channelId}`,
-            authorId: userId,
-            authorName: username,
-            content: openingMessage,
-          });
-
-          if (botToken && channelId !== 'dm') {
-            const sent = await sendCharacterWebhookMessage({
-              channelId,
-              guildId,
-              characterId: char.id,
-              username: char.name,
-              avatarUrl: char.avatar_url,
-              content: result.reply,
-              components: buildCharacterMessageComponents(char.id),
-              botToken,
-            });
-            if (sent && appId) {
-              await deleteOriginalInteractionResponse({
-                applicationId: appId,
-                interactionToken: interaction.token,
-              });
-              return;
-            }
-          }
-
-          if (appId) {
-            await editOriginalInteractionResponse({
-              applicationId: appId,
-              interactionToken: interaction.token,
-              content: `**${char.name}:** ${result.reply}`,
-              components: buildCharacterMessageComponents(char.id),
-            });
-          }
-        } catch (err) {
-          if (appId) {
-            await editOriginalInteractionResponse({
-              applicationId: appId,
-              interactionToken: interaction.token,
-              content: `Could not reach **${char.name}**: ${(err as Error).message}`,
-            });
-          }
-        }
-      };
-
-      if (options?.scheduleBackground) {
-        options.scheduleBackground(runDeferredChat());
-        return {
-          type: DISCORD_RESPONSE_TYPE.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
-          data: { flags: DISCORD_MESSAGE_FLAG_EPHEMERAL },
-        };
-      }
-
-      const result = await chatWithCharacter({
-        characterId: char.id,
-        scopeKey: `channel:${channelId}`,
-        authorId: userId,
-        authorName: username,
-        content: openingMessage,
+      return runCharacterReplyInteraction({
+        interaction,
+        char,
+        channelId,
+        guildId,
+        userId,
+        username,
+        userMessage: openingMessage,
+        quoteUserMessage: false,
+        scheduleBackground: options?.scheduleBackground,
       });
-
-      const botToken = process.env.DISCORD_BOT_TOKEN;
-      if (botToken && channelId !== 'dm') {
-        await sendCharacterWebhookMessage({
-          channelId,
-          guildId,
-          characterId: char.id,
-          username: char.name,
-          avatarUrl: char.avatar_url,
-          content: result.reply,
-          components: buildCharacterMessageComponents(char.id),
-          botToken,
-        });
-        return {
-          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
-          data: {
-            content: `Sent to **${char.name}** (${result.latencyMs}ms).`,
-            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
-          },
-        };
-      }
-
-      return {
-        type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
-        data: {
-          content: `**${char.name}:** ${result.reply}`,
-          components: buildCharacterMessageComponents(char.id),
-        },
-      };
     }
 
     if (subName === 'memory') {
@@ -563,7 +783,7 @@ export async function handleDiscordInteraction(
     }
   }
 
-  // 3. Button Clicks: Continue setup -> Page 2 Modal | Reply -> Talk to Character Modal
+  // 4. Button Clicks: Continue setup -> Page 2 Modal | Reply -> Talk to Character Modal
   if (interaction.type === DISCORD_INTERACTION_TYPE.MESSAGE_COMPONENT) {
     const customId = interaction.data?.custom_id || '';
     if (customId.startsWith('char_continue:')) {
@@ -597,7 +817,7 @@ export async function handleDiscordInteraction(
     }
   }
 
-  // 4. Modal Submissions (Page 1, Page 2, and Pure-Vercel Reply Modal)
+  // 5. Modal Submissions (Page 1, Page 2, and Pure-Vercel Reply Modal)
   if (interaction.type === DISCORD_INTERACTION_TYPE.MODAL_SUBMIT) {
     const customId = interaction.data?.custom_id || '';
     const values = extractModalValues(
@@ -619,83 +839,17 @@ export async function handleDiscordInteraction(
         };
       }
 
-      const appId = interaction.application_id || process.env.DISCORD_APPLICATION_ID || '';
-      const runDeferredReply = async () => {
-        const botToken = process.env.DISCORD_BOT_TOKEN;
-        if (botToken && channelId !== 'dm') {
-          void triggerChannelTyping(channelId, botToken);
-        }
-        try {
-          const result = await chatWithCharacter({
-            characterId: char.id,
-            scopeKey: `channel:${channelId}`,
-            authorId: userId,
-            authorName: username,
-            content: userMessage,
-          });
-
-          if (botToken && channelId !== 'dm') {
-            const sent = await sendCharacterWebhookMessage({
-              channelId,
-              guildId,
-              characterId: char.id,
-              username: char.name,
-              avatarUrl: char.avatar_url,
-              content: `> *${username}: ${userMessage.slice(0, 120)}*\n${result.reply}`,
-              components: buildCharacterMessageComponents(char.id),
-              botToken,
-            });
-            if (sent && appId) {
-              await deleteOriginalInteractionResponse({
-                applicationId: appId,
-                interactionToken: interaction.token,
-              });
-              return;
-            }
-          }
-
-          if (appId) {
-            await editOriginalInteractionResponse({
-              applicationId: appId,
-              interactionToken: interaction.token,
-              content: `**${char.name}:** ${result.reply}`,
-              components: buildCharacterMessageComponents(char.id),
-            });
-          }
-        } catch (err) {
-          if (appId) {
-            await editOriginalInteractionResponse({
-              applicationId: appId,
-              interactionToken: interaction.token,
-              content: `Could not reach **${char.name}**: ${(err as Error).message}`,
-            });
-          }
-        }
-      };
-
-      if (options?.scheduleBackground) {
-        options.scheduleBackground(runDeferredReply());
-        return {
-          type: DISCORD_RESPONSE_TYPE.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
-          data: { flags: DISCORD_MESSAGE_FLAG_EPHEMERAL },
-        };
-      }
-
-      const result = await chatWithCharacter({
-        characterId: char.id,
-        scopeKey: `channel:${channelId}`,
-        authorId: userId,
-        authorName: username,
-        content: userMessage,
+      return runCharacterReplyInteraction({
+        interaction,
+        char,
+        channelId,
+        guildId,
+        userId,
+        username,
+        userMessage,
+        quoteUserMessage: true,
+        scheduleBackground: options?.scheduleBackground,
       });
-
-      return {
-        type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
-        data: {
-          content: `**${char.name}:** ${result.reply}`,
-          components: buildCharacterMessageComponents(char.id),
-        },
-      };
     }
 
     if (customId === 'char_create_page1') {
@@ -703,7 +857,7 @@ export async function handleDiscordInteraction(
       const traitsRaw = values.personality_traits || '';
       const gender = (values.gender || 'Other') as CharacterGender;
       const appearance = (values.appearance || '').trim();
-      const avatarUrl = values.avatar_upload || null;
+      const avatarUrl = await cacheDiscordAvatarUrl(values.avatar_upload || null);
 
       if (!name || !appearance) {
         return {

@@ -103,6 +103,18 @@ export default function App() {
     }
   };
 
+  const handleSeedStarter = async () => {
+    const res = await apiFetch('/api/characters/seed', { method: 'POST' });
+    if (res.ok) {
+      const data = await res.json();
+      const list = (data.characters ?? []) as Character[];
+      setCharacters(list);
+      if (list.length > 0 && !selectedCharacterId) {
+        setSelectedCharacterId(list[0].id);
+      }
+    }
+  };
+
   const handleCharacterSaved = (saved: Character, greeting?: string) => {
     setCharacters((prev) => {
       const exists = prev.some((c) => c.id === saved.id);
@@ -264,6 +276,7 @@ export default function App() {
               characters={characters}
               loading={loading}
               onCreateNew={handleOpenCreate}
+              onSeedStarter={handleSeedStarter}
               onInspect={setInspectingCharacter}
               onEdit={handleOpenEdit}
               onDelete={handleDeleteCharacter}

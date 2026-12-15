@@ -10,7 +10,7 @@
     "start": "node server.ts",
     "gateway": "tsx scripts/run-gateway.ts",
     "register-commands": "tsx scripts/register-commands.ts",
-    "test": "tsx --test src/core/*.test.ts",
+    "test": "tsx --test src/core/*.test.ts src/server/*.test.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"
   },

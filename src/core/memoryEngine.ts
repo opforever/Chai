@@ -48,12 +48,17 @@ export function estimateTokens(text: string): number {
  * Truncates text safely so its estimated tokens never exceed maxTokens.
  */
 export function clampTextToTokens(text: string, maxTokens: number): string {
-  if (maxTokens <= 4) return '';
-  if (estimateTokens(text) <= maxTokens) return text.trim();
-  const maxChars = Math.max(16, Math.floor((maxTokens - 4) * 3.5) - 3);
-  const sliced = text.trim().slice(0, maxChars);
+  const cleaned = text.trim();
+  if (!cleaned || maxTokens <= 5) return '';
+  if (estimateTokens(cleaned) <= maxTokens) return cleaned;
+
+  // Ensure even with "..." (3 chars), total length <= (maxTokens - 4) * 3.5
+  const rawMaxChars = Math.floor((maxTokens - 4) * 3.5) - 3;
+  if (rawMaxChars < 4) return '';
+
+  const sliced = cleaned.slice(0, rawMaxChars);
   const lastSpace = sliced.lastIndexOf(' ');
-  const safeCut = lastSpace > maxChars * 0.6 ? sliced.slice(0, lastSpace) : sliced;
+  const safeCut = lastSpace > rawMaxChars * 0.6 ? sliced.slice(0, lastSpace) : sliced;
   return `${safeCut.trim()}...`;
 }
 
@@ -75,10 +80,19 @@ export function trimWorkingWindow(
     return { kept: [], evicted: [], keptTokens: 0 };
   }
 
+  if (config.maxWorkingMessages <= 0 || config.maxWorkingTokens < 10) {
+    return { kept: [], evicted: messages, keptTokens: 0 };
+  }
+
+  const singleMsgCap =
+    config.maxWorkingTokens >= 16
+      ? Math.floor(config.maxWorkingTokens * 0.65)
+      : config.maxWorkingTokens;
+
   const normalized = messages.map((m) => {
     const safeContent =
       estimateTokens(m.content) > config.maxWorkingTokens
-        ? clampTextToTokens(m.content, Math.floor(config.maxWorkingTokens * 0.65))
+        ? clampTextToTokens(m.content, singleMsgCap)
         : m.content;
     const tokenCount = estimateTokens(safeContent);
     return {
@@ -97,7 +111,7 @@ export function trimWorkingWindow(
     const wouldExceedCount = kept.length >= config.maxWorkingMessages;
     const wouldExceedTokens = keptTokens + msg.token_count > config.maxWorkingTokens;
 
-    if (wouldExceedCount || (kept.length > 0 && wouldExceedTokens)) {
+    if (wouldExceedCount || wouldExceedTokens) {
       const evicted = normalized.slice(0, i + 1);
       return { kept, evicted, keptTokens };
     }
@@ -154,6 +168,47 @@ function tokenizeWords(input: string): Set<string> {
       .split(/\s+/)
       .filter((w) => w.length >= 3)
   );
+}
+
+/**
+ * Returns true when a candidate fact is an exact or near-duplicate (Jaccard >= 0.72)
+ * of any existing fact, preventing paraphrased duplicates from filling the fact store.
+ */
+export function isNearDuplicateFact(
+  candidateText: string,
+  existingTexts: string[],
+  threshold = 0.72
+): boolean {
+  const norm = candidateText.trim().toLowerCase();
+  if (!norm) return true;
+  const candidateTokens = tokenizeWords(norm);
+
+  for (const existing of existingTexts) {
+    const existingNorm = existing.trim().toLowerCase();
+    if (!existingNorm) continue;
+    if (existingNorm === norm) return true;
+    if (
+      norm.length >= 16 &&
+      existingNorm.length >= 16 &&
+      (existingNorm.includes(norm) || norm.includes(existingNorm))
+    ) {
+      return true;
+    }
+
+    if (candidateTokens.size === 0) continue;
+    const existingTokens = tokenizeWords(existingNorm);
+    if (existingTokens.size === 0) continue;
+
+    let intersection = 0;
+    for (const w of candidateTokens) {
+      if (existingTokens.has(w)) intersection += 1;
+    }
+    const union = candidateTokens.size + existingTokens.size - intersection;
+    if (union > 0 && intersection / union >= threshold) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -261,16 +316,27 @@ export function assemblePromptContext(params: AssemblePromptParams): AssembledPr
   const config = params.config ?? DEFAULT_MEMORY_CONFIG;
   const nowMs = params.nowMs ?? Date.now();
 
-  const safeSystem = clampTextToTokens(params.systemPrompt, 1100);
+  const safeSystem = clampTextToTokens(
+    params.systemPrompt,
+    Math.min(1100, Math.floor(config.maxTotalInputTokens * 0.45))
+  );
   const systemTokens = estimateTokens(safeSystem);
 
-  const safeSummary = clampTextToTokens(params.rollingSummary || '', config.maxSummaryTokens);
+  const summaryCap = Math.min(
+    config.maxSummaryTokens,
+    Math.max(0, config.maxTotalInputTokens - systemTokens - 120)
+  );
+  const safeSummary = clampTextToTokens(params.rollingSummary || '', summaryCap);
   const summaryTokens = safeSummary ? estimateTokens(safeSummary) : 0;
 
+  const factsCap = Math.min(
+    config.maxFactsTokens,
+    Math.max(0, config.maxTotalInputTokens - systemTokens - summaryTokens - 80)
+  );
   const injectedFacts = selectRelevantFacts(
     params.facts,
     params.currentUserMessage.content,
-    config,
+    { ...config, maxFactsTokens: factsCap },
     nowMs
   );
   const factsBlock =
@@ -280,13 +346,17 @@ export function assemblePromptContext(params: AssemblePromptParams): AssembledPr
   const factsTokens = factsBlock ? estimateTokens(factsBlock) : 0;
 
   const formattedCurrentTurn = `${params.currentUserMessage.authorName}: ${params.currentUserMessage.content}`;
-  const clampedCurrentTurn = clampTextToTokens(formattedCurrentTurn, 700);
+  const turnCap = Math.min(
+    700,
+    Math.max(0, config.maxTotalInputTokens - systemTokens - summaryTokens - factsTokens)
+  );
+  const clampedCurrentTurn = clampTextToTokens(formattedCurrentTurn, turnCap);
   const currentTurnTokens = estimateTokens(clampedCurrentTurn);
 
-  // Remaining budget strictly allocated to Tier 1 working window
+  // Remaining budget strictly allocated to Tier 1 working window (never floors above remaining budget)
   const fixedTokens = systemTokens + summaryTokens + factsTokens + currentTurnTokens + 24;
   const availableWorkingBudget = Math.max(
-    120,
+    0,
     Math.min(config.maxWorkingTokens, config.maxTotalInputTokens - fixedTokens)
   );
 

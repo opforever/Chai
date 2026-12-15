@@ -14,7 +14,7 @@
   ],
   "functions": {
     "api/index.ts": {
-      "includeFiles": "supabase/schema.sql"
+      "includeFiles": "{supabase/schema.sql,src/assets/images/*}"
     }
   },
   "crons": [
