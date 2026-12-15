@@ -1360,3 +1360,216 @@ test('Long Discord debate hands off seamlessly across serverless chunks via /api
   }
 });
 
+test('/character edit lets creators edit only their own characters across Page 1 and Page 2 modals and syncs Discord role', async () => {
+  const { createCharacter, getCharacter, clearActivityLogs } = await import('./db');
+
+  await clearActivityLogs();
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origFetch = globalThis.fetch;
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+
+  const ownChar = await createCharacter({
+    creator_user_id: 'creator-1',
+    creator_username: 'OwnerOne',
+    guild_id: 'g-edit-1',
+    name: 'Lyra Original',
+    avatar_url: 'https://cdn.example.com/lyra.png',
+    personality_traits: ['witty', 'curious'],
+    gender: 'Female',
+    appearance: 'Blue cloak and lantern.',
+    backstory: 'Travels between forgotten clocktowers.',
+    answer_length: 'medium',
+    nsfw_enabled: false,
+    speaking_style: 'Playful and brisk.',
+    custom_instructions: 'Mention clockwork often.',
+    discord_role_id: 'role-lyra-1',
+  });
+
+  const otherChar = await createCharacter({
+    creator_user_id: 'creator-2',
+    creator_username: 'OwnerTwo',
+    guild_id: 'g-edit-1',
+    name: 'Rex Foreign',
+    personality_traits: ['fierce'],
+    gender: 'Male',
+    appearance: 'Red scarf.',
+    backstory: 'Belongs to another user.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+  });
+
+  const roleRenames: Array<{ url: string; body: string }> = [];
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    url: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const u = String(url);
+    if (u.includes('/guilds/g-edit-1/roles/role-lyra-1') && init?.method === 'PATCH') {
+      roleRenames.push({ url: u, body: String(init.body || '') });
+      return new Response(JSON.stringify({ id: 'role-lyra-1' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  try {
+    // 1. Autocomplete on /character edit filters strictly to creator-1's characters
+    const autoRes = await handleDiscordInteraction({
+      id: 'int-edit-auto',
+      type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND_AUTOCOMPLETE,
+      token: 'tok-auto',
+      guild_id: 'g-edit-1',
+      member: { user: { id: 'creator-1', username: 'OwnerOne' } },
+      data: {
+        name: 'character',
+        options: [
+          {
+            type: 1,
+            name: 'edit',
+            options: [{ name: 'name', type: 3, value: '', focused: true }],
+          },
+        ],
+      },
+    });
+    const choices = (autoRes.data as { choices: Array<{ value: string }> }).choices.map(
+      (c) => c.value
+    );
+    assert.ok(choices.includes('Lyra Original'));
+    assert.equal(choices.includes('Rex Foreign'), false);
+
+    // 2. Attempting /character edit on someone else's character is rejected
+    const forbiddenOpen = await handleDiscordInteraction({
+      id: 'int-edit-deny-1',
+      type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+      token: 'tok-deny-1',
+      guild_id: 'g-edit-1',
+      channel_id: 'ch-edit-1',
+      member: { user: { id: 'creator-1', username: 'OwnerOne' } },
+      data: {
+        name: 'character',
+        options: [{ type: 1, name: 'edit', options: [{ name: 'name', type: 3, value: 'Rex Foreign' }] }],
+      },
+    });
+    assert.equal(forbiddenOpen.type, DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE);
+    assert.match((forbiddenOpen.data as { content: string }).content, /only edit characters you created/i);
+
+    // 3. Owner opening /character edit gets pre-filled Page 1 Modal
+    const modal1 = await handleDiscordInteraction({
+      id: 'int-edit-open',
+      type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+      token: 'tok-open',
+      guild_id: 'g-edit-1',
+      channel_id: 'ch-edit-1',
+      member: { user: { id: 'creator-1', username: 'OwnerOne' } },
+      data: {
+        name: 'character',
+        options: [{ type: 1, name: 'edit', options: [{ name: 'name', type: 3, value: 'Lyra Original' }] }],
+      },
+    });
+    assert.equal(modal1.type, DISCORD_RESPONSE_TYPE.MODAL);
+    const modal1Data = modal1.data as { custom_id: string; components: Array<{ component: { custom_id: string; value?: string; options?: Array<{ value: string; default?: boolean }> } }> };
+    assert.equal(modal1Data.custom_id, `char_edit_page1:${ownChar.id}`);
+    assert.equal(
+      modal1Data.components.find((c) => c.component.custom_id === 'character_name')?.component.value,
+      'Lyra Original'
+    );
+
+    // 4. Non-owner directly forging char_edit_page1 modal submit is also rejected
+    const forgedSubmit = await handleDiscordInteraction({
+      id: 'int-edit-forge',
+      type: DISCORD_INTERACTION_TYPE.MODAL_SUBMIT,
+      token: 'tok-forge',
+      guild_id: 'g-edit-1',
+      channel_id: 'ch-edit-1',
+      member: { user: { id: 'creator-2', username: 'Intruder' } },
+      data: {
+        custom_id: `char_edit_page1:${ownChar.id}`,
+        components: [
+          { type: 18, component: { type: 4, custom_id: 'character_name', value: 'Hacked' } },
+          { type: 18, component: { type: 4, custom_id: 'appearance', value: 'Stolen' } },
+        ],
+      },
+    });
+    assert.match((forgedSubmit.data as { content: string }).content, /only edit characters you created/i);
+
+    // 5. Owner submits Page 1 edits (omitting avatar keeps existing avatar!)
+    const step1Submit = await handleDiscordInteraction({
+      id: 'int-edit-p1-sub',
+      type: DISCORD_INTERACTION_TYPE.MODAL_SUBMIT,
+      token: 'tok-p1-sub',
+      guild_id: 'g-edit-1',
+      channel_id: 'ch-edit-1',
+      member: { user: { id: 'creator-1', username: 'OwnerOne' } },
+      data: {
+        custom_id: `char_edit_page1:${ownChar.id}`,
+        components: [
+          { type: 18, component: { type: 4, custom_id: 'character_name', value: 'Lyra Updated' } },
+          { type: 18, component: { type: 4, custom_id: 'personality_traits', value: 'bold, sharp' } },
+          { type: 18, component: { type: 3, custom_id: 'gender', values: ['Non-binary'] } },
+          { type: 18, component: { type: 4, custom_id: 'appearance', value: 'Silver cape and brass goggles.' } },
+        ],
+      },
+    });
+    const buttons = (
+      step1Submit.data as { components: Array<{ components: Array<{ custom_id: string }> }> }
+    ).components[0].components;
+    const continueId = buttons.find((b) => b.custom_id.startsWith('char_edit_continue:'))!.custom_id;
+
+    // 6. Clicking Continue opens pre-filled Page 2 Modal
+    const modal2 = await handleDiscordInteraction({
+      id: 'int-edit-cont',
+      type: DISCORD_INTERACTION_TYPE.MESSAGE_COMPONENT,
+      token: 'tok-cont',
+      guild_id: 'g-edit-1',
+      channel_id: 'ch-edit-1',
+      member: { user: { id: 'creator-1', username: 'OwnerOne' } },
+      data: { custom_id: continueId },
+    });
+    assert.equal(modal2.type, DISCORD_RESPONSE_TYPE.MODAL);
+    const modal2Data = modal2.data as { custom_id: string; components: Array<{ component: { custom_id: string; value?: string } }> };
+    assert.equal(
+      modal2Data.components.find((c) => c.component.custom_id === 'speaking_style')?.component.value,
+      'Playful and brisk.'
+    );
+
+    // 7. Submit Page 2 -> updates DB, preserves avatar, renames role!
+    const doneRes = await handleDiscordInteraction({
+      id: 'int-edit-p2-sub',
+      type: DISCORD_INTERACTION_TYPE.MODAL_SUBMIT,
+      token: 'tok-p2-sub',
+      guild_id: 'g-edit-1',
+      channel_id: 'ch-edit-1',
+      member: { user: { id: 'creator-1', username: 'OwnerOne' } },
+      data: {
+        custom_id: modal2Data.custom_id,
+        components: [
+          { type: 18, component: { type: 4, custom_id: 'backstory', value: 'Rebuilt the sky observatory.' } },
+          { type: 18, component: { type: 4, custom_id: 'speaking_style', value: 'Dry wit and poetic precision.' } },
+          { type: 18, component: { type: 4, custom_id: 'custom_instructions', value: 'Always verify altitude.' } },
+          { type: 18, component: { type: 3, custom_id: 'answer_length', values: ['long'] } },
+          { type: 18, component: { type: 21, custom_id: 'nsfw_content', values: ['no'] } },
+        ],
+      },
+    });
+    assert.match((doneRes.data as { content: string }).content, /Updated \*\*Lyra Updated\*\*/);
+
+    const fresh = await getCharacter(ownChar.id);
+    assert.equal(fresh?.name, 'Lyra Updated');
+    assert.equal(fresh?.avatar_url, 'https://cdn.example.com/lyra.png');
+    assert.deepEqual(fresh?.personality_traits, ['bold', 'sharp']);
+    assert.equal(fresh?.gender, 'Non-binary');
+    assert.equal(fresh?.answer_length, 'long');
+    assert.equal(fresh?.speaking_style, 'Dry wit and poetic precision.');
+    assert.equal(fresh?.custom_instructions, 'Always verify altitude.');
+    assert.equal(roleRenames.length, 1);
+    assert.match(roleRenames[0].body, /Lyra Updated/);
+  } finally {
+    await deleteCharacter(ownChar.id);
+    await deleteCharacter(otherChar.id);
+    await clearActivityLogs();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+  }
+});
+
+

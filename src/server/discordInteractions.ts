@@ -289,6 +289,191 @@ function buildPage2Modal(draftId: string) {
   };
 }
 
+function buildEditPage1Modal(char: Character) {
+  const traitsValue = char.personality_traits.join(', ').slice(0, 200);
+  const appearanceValue = char.appearance.trim().slice(0, 500);
+  const nameValue = char.name.trim().slice(0, 60);
+
+  return {
+    type: DISCORD_RESPONSE_TYPE.MODAL,
+    data: {
+      custom_id: `char_edit_page1:${char.id}`,
+      title: `Edit ${char.name}`.slice(0, 45),
+      components: [
+        {
+          type: 18,
+          label: 'Profile picture (optional)',
+          description: 'Upload a new image to replace avatar, or leave blank to keep current',
+          component: {
+            type: 19,
+            custom_id: 'avatar_upload',
+            min_values: 0,
+            max_values: 1,
+            required: false,
+            file_types: ['image'],
+          },
+        },
+        {
+          type: 18,
+          label: 'Character name',
+          component: {
+            type: 4,
+            custom_id: 'character_name',
+            style: 1,
+            ...(nameValue.length >= 1 ? { value: nameValue } : {}),
+            required: true,
+            min_length: 1,
+            max_length: 60,
+          },
+        },
+        {
+          type: 18,
+          label: 'Personality traits',
+          component: {
+            type: 4,
+            custom_id: 'personality_traits',
+            style: 1,
+            placeholder: 'Separated with commas (e.g.: kind, helpful, tactical)',
+            ...(traitsValue.length >= 2 ? { value: traitsValue } : {}),
+            required: true,
+            min_length: 2,
+            max_length: 200,
+          },
+        },
+        {
+          type: 18,
+          label: 'Gender',
+          component: {
+            type: 3,
+            custom_id: 'gender',
+            placeholder: 'Make a selection',
+            required: true,
+            options: [
+              { label: 'Male', value: 'Male', default: char.gender === 'Male' },
+              { label: 'Female', value: 'Female', default: char.gender === 'Female' },
+              { label: 'Non-binary', value: 'Non-binary', default: char.gender === 'Non-binary' },
+              { label: 'Other', value: 'Other', default: char.gender === 'Other' },
+            ],
+          },
+        },
+        {
+          type: 18,
+          label: 'Appearance',
+          component: {
+            type: 4,
+            custom_id: 'appearance',
+            style: 2,
+            ...(appearanceValue.length >= 4 ? { value: appearanceValue } : {}),
+            required: true,
+            min_length: 4,
+            max_length: 500,
+          },
+        },
+      ],
+    },
+  };
+}
+
+function buildEditPage2Modal(draftId: string, char: Character) {
+  const backstoryValue = char.backstory.trim().slice(0, 1000);
+  const speakingStyleValue = (char.speaking_style || '').trim().slice(0, 200);
+  const instructionsValue = (char.custom_instructions || '').trim().slice(0, 400);
+
+  return {
+    type: DISCORD_RESPONSE_TYPE.MODAL,
+    data: {
+      custom_id: `char_edit_page2:${draftId}:${char.id}`,
+      title: `Edit ${char.name} (Step 2)`.slice(0, 45),
+      components: [
+        {
+          type: 18,
+          label: 'Short backstory',
+          component: {
+            type: 4,
+            custom_id: 'backstory',
+            style: 2,
+            ...(backstoryValue.length >= 5 ? { value: backstoryValue } : {}),
+            required: true,
+            min_length: 5,
+            max_length: 1000,
+          },
+        },
+        {
+          type: 18,
+          label: 'Speaking style (optional)',
+          component: {
+            type: 4,
+            custom_id: 'speaking_style',
+            style: 1,
+            placeholder: 'How do they talk? Tone, cadence, quirks...',
+            ...(speakingStyleValue ? { value: speakingStyleValue } : {}),
+            required: false,
+            max_length: 200,
+          },
+        },
+        {
+          type: 18,
+          label: 'Custom instructions (optional)',
+          component: {
+            type: 4,
+            custom_id: 'custom_instructions',
+            style: 2,
+            placeholder: 'Extra behavior rules or persona reminders...',
+            ...(instructionsValue ? { value: instructionsValue } : {}),
+            required: false,
+            max_length: 400,
+          },
+        },
+        {
+          type: 18,
+          label: 'Answer length',
+          component: {
+            type: 3,
+            custom_id: 'answer_length',
+            placeholder: 'Make a selection',
+            required: true,
+            options: [
+              {
+                label: 'Short (<= 20 words)',
+                value: 'short',
+                default: char.answer_length === 'short',
+              },
+              {
+                label: 'Medium (<= 50 words)',
+                value: 'medium',
+                default: char.answer_length === 'medium',
+              },
+              {
+                label: 'Long (<= 100 words)',
+                value: 'long',
+                default: char.answer_length === 'long',
+              },
+              {
+                label: 'Very long (<= 200 words)',
+                value: 'very_long',
+                default: char.answer_length === 'very_long',
+              },
+            ],
+          },
+        },
+        {
+          type: 18,
+          label: 'NSFW content',
+          component: {
+            type: 21,
+            custom_id: 'nsfw_content',
+            required: true,
+            options: [
+              { label: 'Yes', value: 'yes', default: char.nsfw_enabled === true },
+              { label: 'No', value: 'no', default: char.nsfw_enabled !== true },
+            ],
+          },
+        },
+      ],
+    },
+  };
+}
+
 function buildReplyModal(characterId: string, characterName: string) {
   return {
     type: DISCORD_RESPONSE_TYPE.MODAL,
@@ -862,7 +1047,11 @@ export async function handleDiscordInteraction(
     const query = String(focused?.value ?? '').trim().toLowerCase();
 
     const chars = await listCharacters(guildId);
+    const ownedOnly =
+      interaction.data?.name === 'character' &&
+      (sub?.name === 'edit' || sub?.name === 'delete');
     const filtered = chars
+      .filter((c) => (!ownedOnly || c.creator_user_id === userId))
       .filter((c) => !query || c.name.toLowerCase().includes(query))
       .slice(0, 25)
       .map((c) => ({
@@ -1337,6 +1526,29 @@ export async function handleDiscordInteraction(
       };
     }
 
+    if (subName === 'edit') {
+      const char = await findCharacterByName(subOpts.name || '', guildId);
+      if (!char) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: `Character "${subOpts.name}" not found. Try \`/character list\`.`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      if (char.creator_user_id !== userId) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: `You can only edit characters you created. **${char.name}** belongs to **${char.creator_username}**.`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      return buildEditPage1Modal(char);
+    }
+
     if (subName === 'delete') {
       const char = await findCharacterByName(subOpts.name || '', guildId);
       if (!char) {
@@ -1393,6 +1605,102 @@ export async function handleDiscordInteraction(
         };
       }
       return buildPage2Modal(draft.id);
+    }
+
+    if (customId.startsWith('char_edit_continue:')) {
+      const [, draftId, charId] = customId.split(':');
+      const [draft, char] = await Promise.all([
+        getCharacterDraft(draftId),
+        getCharacter(charId),
+      ]);
+      if (!draft || !char) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: !char
+              ? 'This character no longer exists.'
+              : 'Edit draft expired. Please run `/character edit` again.',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      if (char.creator_user_id !== userId || draft.user_id !== userId) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: `You can only edit characters you created. **${char.name}** belongs to **${char.creator_username}**.`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      return buildEditPage2Modal(draft.id, char);
+    }
+
+    if (customId.startsWith('char_edit_save1:')) {
+      const [, draftId, charId] = customId.split(':');
+      const [draft, char] = await Promise.all([
+        getCharacterDraft(draftId),
+        getCharacter(charId),
+      ]);
+      if (!draft || !char) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: !char
+              ? 'This character no longer exists.'
+              : 'Edit draft expired. Please run `/character edit` again.',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      if (char.creator_user_id !== userId || draft.user_id !== userId) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: `You can only edit characters you created. **${char.name}** belongs to **${char.creator_username}**.`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      const roleGuildId = char.guild_id ?? guildId;
+      let roleId = char.discord_role_id;
+      if (botToken && roleGuildId && (draft.name !== char.name || !roleId)) {
+        roleId = await ensureMentionableCharacterRole({
+          guildId: roleGuildId,
+          name: draft.name,
+          existingRoleId: roleId,
+          botToken,
+        });
+      }
+
+      const updated = await updateCharacter(char.id, {
+        name: draft.name,
+        avatar_url: draft.avatar_url ?? char.avatar_url,
+        personality_traits: draft.personality_traits,
+        gender: draft.gender,
+        appearance: draft.appearance,
+        discord_role_id: roleId,
+      });
+
+      await deleteCharacterDraft(draft.id);
+      await appendActivityLog({
+        level: 'info',
+        source: 'interaction',
+        title: `Character edited: ${updated?.name ?? draft.name}`,
+        detail: `${username} updated profile details via /character edit.`,
+        channel_id: channelId,
+        character_name: updated?.name ?? draft.name,
+      });
+
+      return {
+        type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+        data: {
+          content: `Updated **${updated?.name ?? draft.name}** successfully.`,
+          flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+        },
+      };
     }
 
     if (customId.startsWith('char_reply:')) {
@@ -1585,6 +1893,182 @@ export async function handleDiscordInteraction(
         data: {
           content: greeting,
           components: continueBtnRow,
+        },
+      };
+    }
+
+    if (customId.startsWith('char_edit_page1:')) {
+      const charId = customId.split(':')[1];
+      const char = await getCharacter(charId);
+      if (!char) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: 'This character no longer exists.',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      if (char.creator_user_id !== userId) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: `You can only edit characters you created. **${char.name}** belongs to **${char.creator_username}**.`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      const name = (values.character_name || '').trim();
+      const traitsRaw = values.personality_traits || '';
+      const gender = (values.gender || char.gender) as CharacterGender;
+      const appearance = (values.appearance || '').trim();
+      const uploadedAvatar = await cacheDiscordAvatarUrl(values.avatar_upload || null);
+      const avatarUrl = uploadedAvatar || char.avatar_url;
+
+      if (!name || !appearance) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: 'Character name and appearance are required.',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      const draft = await createCharacterDraft({
+        user_id: userId,
+        username,
+        guild_id: guildId,
+        channel_id: channelId,
+        avatar_url: avatarUrl,
+        name,
+        personality_traits: traitsRaw
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+        gender: ['Male', 'Female', 'Non-binary', 'Other'].includes(gender)
+          ? gender
+          : char.gender,
+        appearance,
+      });
+
+      return {
+        type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+        data: {
+          content:
+            `Step 1 changes for **${name}** staged. Save now, or continue to edit backstory, speaking style, instructions, answer length & NSFW.`,
+          flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          components: [
+            {
+              type: 1,
+              components: [
+                {
+                  type: 2,
+                  style: 1,
+                  label: 'Edit Backstory & Settings (Step 2)',
+                  custom_id: `char_edit_continue:${draft.id}:${char.id}`,
+                },
+                {
+                  type: 2,
+                  style: 3,
+                  label: 'Save Changes Now',
+                  custom_id: `char_edit_save1:${draft.id}:${char.id}`,
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
+
+    if (customId.startsWith('char_edit_page2:')) {
+      const [, draftId, charId] = customId.split(':');
+      const [draft, char] = await Promise.all([
+        getCharacterDraft(draftId),
+        getCharacter(charId),
+      ]);
+      if (!draft || !char) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: !char
+              ? 'This character no longer exists.'
+              : 'Edit draft expired. Please run `/character edit` again.',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+      if (char.creator_user_id !== userId || draft.user_id !== userId) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: `You can only edit characters you created. **${char.name}** belongs to **${char.creator_username}**.`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      const backstory = (values.backstory || '').trim() || char.backstory;
+      const speakingStyle =
+        values.speaking_style !== undefined ? values.speaking_style.trim() : char.speaking_style;
+      const customInstructions =
+        values.custom_instructions !== undefined
+          ? values.custom_instructions.trim()
+          : char.custom_instructions;
+      const answerLength = (['short', 'medium', 'long', 'very_long'].includes(
+        values.answer_length
+      )
+        ? values.answer_length
+        : char.answer_length) as AnswerLength;
+      const nsfwEnabled =
+        values.nsfw_content === 'yes'
+          ? true
+          : values.nsfw_content === 'no'
+            ? false
+            : char.nsfw_enabled;
+
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      const roleGuildId = char.guild_id ?? guildId;
+      let roleId = char.discord_role_id;
+      if (botToken && roleGuildId && (draft.name !== char.name || !roleId)) {
+        roleId = await ensureMentionableCharacterRole({
+          guildId: roleGuildId,
+          name: draft.name,
+          existingRoleId: roleId,
+          botToken,
+        });
+      }
+
+      const updated = await updateCharacter(char.id, {
+        name: draft.name,
+        avatar_url: draft.avatar_url ?? char.avatar_url,
+        personality_traits: draft.personality_traits,
+        gender: draft.gender,
+        appearance: draft.appearance,
+        backstory,
+        speaking_style: speakingStyle,
+        custom_instructions: customInstructions,
+        answer_length: answerLength,
+        nsfw_enabled: nsfwEnabled,
+        discord_role_id: roleId,
+      });
+
+      await deleteCharacterDraft(draft.id);
+      await appendActivityLog({
+        level: 'info',
+        source: 'interaction',
+        title: `Character edited: ${updated?.name ?? draft.name}`,
+        detail: `${username} updated full persona settings via /character edit.`,
+        channel_id: channelId,
+        character_name: updated?.name ?? draft.name,
+      });
+
+      return {
+        type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+        data: {
+          content: `Updated **${updated?.name ?? draft.name}** (${answerLength}${nsfwEnabled ? ', NSFW' : ''}) successfully.`,
+          flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
         },
       };
     }

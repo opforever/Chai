@@ -245,7 +245,7 @@ export function DeployIntegrationsView() {
               <code className="text-slate-300">/talk</code>,{' '}
               <code className="text-slate-300">/debate</code>,{' '}
               <code className="text-slate-300">/halt</code>,{' '}
-              <code className="text-slate-300">/character create|summon|chat|info|memory|list</code>,
+              <code className="text-slate-300">/character create|edit|delete|summon|chat|info|memory|list</code>,
               and <strong className="text-slate-200">Apps → Reply to Character</strong> all run 100%
               on Vercel with zero external server.
             </p>

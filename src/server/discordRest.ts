@@ -96,6 +96,20 @@ export const SLASH_COMMANDS_PAYLOAD = [
       },
       {
         type: 1,
+        name: 'edit',
+        description: 'Edit one of your own AI characters',
+        options: [
+          {
+            type: 3,
+            name: 'name',
+            description: 'Name of your character to edit',
+            required: true,
+            autocomplete: true,
+          },
+        ],
+      },
+      {
+        type: 1,
         name: 'delete',
         description: 'Delete one of your custom characters',
         options: [
