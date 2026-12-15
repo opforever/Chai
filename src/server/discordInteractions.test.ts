@@ -892,3 +892,237 @@ test('/debate slash command and Web API endpoints run two-character debates with
     else process.env.TOKENHARBOR_API_KEY = origThKey;
   }
 });
+
+test('Settings API unlocks custom debate max rounds and /halt stops active debates cleanly', async () => {
+  const http = await import('node:http');
+  const { createApiApp } = await import('./app');
+  const { issueSessionToken } = await import('./auth');
+  const { clearActivityLogs, createCharacter, deleteCharacter, resetAppSettings } = await import('./db');
+
+  await clearActivityLogs();
+  await resetAppSettings();
+
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origThKey = process.env.TOKENHARBOR_API_KEY;
+  const origFetch = globalThis.fetch;
+
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+  process.env.TOKENHARBOR_API_KEY = 'test-th-key';
+
+  const charA = await createCharacter({
+    name: 'HaltTesterA',
+    personality_traits: ['stoic'],
+    gender: 'Male',
+    appearance: 'Iron coat',
+    backstory: 'Debates patiently.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: 'g-halt-1',
+  });
+  const charB = await createCharacter({
+    name: 'HaltTesterB',
+    personality_traits: ['fiery'],
+    gender: 'Female',
+    appearance: 'Gold visor',
+    backstory: 'Counters swiftly.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: 'g-halt-1',
+  });
+
+  const webhookPosts: string[] = [];
+  const channelPosts: string[] = [];
+  let turnCounter = 0;
+
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    url: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const u = String(url);
+    const bodyText = typeof init?.body === 'string' ? init.body : '';
+    if (u.includes('/chat/completions')) {
+      turnCounter += 1;
+      // Trigger /halt from Discord as soon as turn 3 starts generating
+      if (turnCounter === 3) {
+        await handleDiscordInteraction({
+          id: 'int-halt-mid',
+          type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+          token: 'tok-halt-mid',
+          guild_id: 'g-halt-1',
+          channel_id: 'ch-halt-1',
+          member: { user: { id: 'u-stop', username: 'husSON' } },
+          data: { name: 'halt' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: `Argument #${turnCounter} presented sharply.` } }],
+          usage: { total_tokens: 30 },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith('/channels/ch-halt-1/webhooks')) {
+      if ((init?.method || 'GET') === 'POST') {
+        return new Response(JSON.stringify({ id: 'wh-h1', token: 'tok-h1' }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify([{ id: 'wh-h1', token: 'tok-h1', name: 'HarborCord Personas' }]),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/webhooks/wh-h1/tok-h1')) {
+      webhookPosts.push(bodyText);
+      return new Response(JSON.stringify({ id: `wh-halt-${webhookPosts.length}` }), { status: 200 });
+    }
+    if (u.includes('/channels/ch-halt-1/messages')) {
+      channelPosts.push(bodyText);
+      return new Response(JSON.stringify({ id: `ch-msg-${channelPosts.length}` }), { status: 200 });
+    }
+    if (u.includes('/webhooks/app-halt/')) {
+      return new Response(JSON.stringify({ id: 'orig-1' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const { token } = issueSessionToken();
+
+  try {
+    // 1. Update Settings to allow up to 40 rounds and 0ms delay for fast test
+    const putRes = await origFetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        debateMaxRounds: 40,
+        debateDelayMs: 0,
+      }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = (await putRes.json()) as { settings: { debateMaxRounds: number } };
+    assert.equal(putJson.settings.debateMaxRounds, 40);
+
+    // 2. Calling /halt with no active debate returns ephemeral notice
+    const idleHalt = await handleDiscordInteraction({
+      id: 'int-halt-idle',
+      type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+      token: 'tok-halt-idle',
+      guild_id: 'g-halt-1',
+      channel_id: 'ch-halt-1',
+      member: { user: { id: 'u-stop', username: 'husSON' } },
+      data: { name: 'halt' },
+    });
+    assert.match((idleHalt.data as { content: string }).content, /No active debate/);
+
+    // 3. Start an 8-round /debate (> 5 rounds!) -> gets halted on turn 3 before completing all 16 turns
+    const pending: Promise<void>[] = [];
+    const debAck = await handleDiscordInteraction(
+      {
+        id: 'int-deb-8',
+        application_id: 'app-halt',
+        type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+        token: 'tok-deb-8',
+        guild_id: 'g-halt-1',
+        channel_id: 'ch-halt-1',
+        member: { user: { id: 'u-start', username: 'husSON' } },
+        data: {
+          name: 'debate',
+          options: [
+            { name: 'character1', type: 3, value: 'HaltTesterA' },
+            { name: 'character2', type: 3, value: 'HaltTesterB' },
+            { name: 'topic', type: 3, value: 'Should debates have a 40 round cap?' },
+            { name: 'rounds', type: 4, value: 8 },
+          ],
+        },
+      },
+      { scheduleBackground: (task) => pending.push(task) }
+    );
+    assert.equal(debAck.type, DISCORD_RESPONSE_TYPE.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE);
+    await Promise.allSettled(pending);
+
+    // Should have posted opener + 2 webhook turns + halted banner (stopped before turn 3 posted!)
+    assert.equal(webhookPosts.length, 2);
+    assert.ok(channelPosts.some((p) => p.includes('8 rounds')));
+    assert.ok(channelPosts.some((p) => p.includes('Debate Halted') && p.includes('husSON')));
+
+    // 4. Web Studio /api/debate/turn -> /api/debate/halt flow
+    const step1 = await origFetch(`${baseUrl}/api/debate/turn`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        debateId: '00000000-0000-4000-8000-000000000777',
+        characterAId: charA.id,
+        characterBId: charB.id,
+        topic: 'Testing Web Studio Halt',
+        round: 1,
+        totalRounds: 12,
+        speaker: 'A',
+        transcript: [],
+        announceOpener: true,
+      }),
+    });
+    assert.equal(step1.status, 200);
+    const step1Json = (await step1.json()) as { halted: boolean; debateId: string };
+    assert.equal(step1Json.halted, false);
+
+    const haltWeb = await origFetch(`${baseUrl}/api/debate/halt`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ debateId: '00000000-0000-4000-8000-000000000777' }),
+    });
+    const haltWebJson = (await haltWeb.json()) as { haltedCount: number };
+    assert.equal(haltWebJson.haltedCount, 1);
+
+    const step2 = await origFetch(`${baseUrl}/api/debate/turn`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        debateId: '00000000-0000-4000-8000-000000000777',
+        characterAId: charA.id,
+        characterBId: charB.id,
+        topic: 'Testing Web Studio Halt',
+        round: 1,
+        totalRounds: 12,
+        speaker: 'B',
+        transcript: [],
+      }),
+    });
+    const step2Json = (await step2.json()) as { halted: boolean; haltedBy: string };
+    assert.equal(step2Json.halted, true);
+    assert.equal(step2Json.haltedBy, 'Web Studio');
+
+    // 5. Reset settings
+    const resetRes = await origFetch(`${baseUrl}/api/settings/reset`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(resetRes.status, 200);
+  } finally {
+    server.close();
+    await resetAppSettings();
+    await deleteCharacter(charA.id);
+    await deleteCharacter(charB.id);
+    await clearActivityLogs();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    if (origThKey === undefined) delete process.env.TOKENHARBOR_API_KEY;
+    else process.env.TOKENHARBOR_API_KEY = origThKey;
+  }
+});

@@ -7,30 +7,62 @@ import {
 import {
   assemblePromptContext,
   clampTextToTokens,
-  DEFAULT_MEMORY_CONFIG,
   estimateTokens,
+  trimWorkingWindow,
 } from '../core/memoryEngine.js';
+import { DEFAULT_APP_SETTINGS, memoryConfigFromSettings } from '../core/settings.js';
 import type { Character, DebateResult, DebateTurn, MemoryMessage } from '../core/types.js';
 import {
   appendActivityLog,
   appendMemoryMessage,
+  archiveMemoryMessages,
+  finishDebateSession,
+  getAppSettings,
   getCharacter,
   getMemoryState,
+  isDebateHalted,
   listActiveWorkingMessages,
   listMemoryFacts,
+  startDebateSession,
+  updateDebateSessionRound,
   upsertMemoryState,
 } from './db.js';
 import { consolidateMemoryWithLLM, generateCharacterReply } from './tokenHarbor.js';
-import { trimWorkingWindow } from '../core/memoryEngine.js';
-import { archiveMemoryMessages } from './db.js';
 
-export const DEFAULT_DEBATE_ROUNDS = 2;
-export const MAX_DEBATE_ROUNDS = 5;
+export const DEFAULT_DEBATE_ROUNDS = DEFAULT_APP_SETTINGS.debateDefaultRounds;
+export const DEFAULT_MAX_DEBATE_ROUNDS = DEFAULT_APP_SETTINGS.debateMaxRounds;
 
-export function clampDebateRounds(raw: unknown): number {
+export function clampDebateRounds(
+  raw: unknown,
+  maxRounds = DEFAULT_MAX_DEBATE_ROUNDS,
+  defaultRounds = DEFAULT_DEBATE_ROUNDS
+): number {
+  const safeMax = Math.max(1, Math.round(maxRounds));
+  const safeDefault = Math.max(1, Math.min(safeMax, Math.round(defaultRounds)));
+  if (raw === undefined || raw === null || raw === '') return safeDefault;
   const n = typeof raw === 'number' ? Math.round(raw) : Number(raw);
-  if (!Number.isFinite(n)) return DEFAULT_DEBATE_ROUNDS;
-  return Math.max(1, Math.min(MAX_DEBATE_ROUNDS, n));
+  if (!Number.isFinite(n)) return safeDefault;
+  return Math.max(1, Math.min(safeMax, n));
+}
+
+async function interruptibleSleep(
+  ms: number,
+  debateId: string,
+  scopeKey: string
+): Promise<{ halted: boolean; haltedBy: string | null }> {
+  if (ms <= 0) {
+    return isDebateHalted(debateId, scopeKey);
+  }
+  const chunkMs = 200;
+  let elapsed = 0;
+  while (elapsed < ms) {
+    const haltCheck = await isDebateHalted(debateId, scopeKey);
+    if (haltCheck.halted) return haltCheck;
+    const step = Math.min(chunkMs, ms - elapsed);
+    await new Promise((r) => setTimeout(r, step));
+    elapsed += step;
+  }
+  return isDebateHalted(debateId, scopeKey);
 }
 
 export async function runDebateTurn(params: {
@@ -62,10 +94,12 @@ export async function runDebateTurn(params: {
   const opponent = speaker === 'A' ? characterB : characterA;
   const stanceHint = speaker === 'A' ? stanceA : stanceB;
 
-  const [state, facts] = await Promise.all([
+  const [state, facts, settings] = await Promise.all([
     getMemoryState(activeChar.id, scopeKey),
     listMemoryFacts(activeChar.id, scopeKey),
+    getAppSettings(),
   ]);
+  const memConfig = memoryConfigFromSettings(settings);
 
   const systemPrompt = buildDebateSystemPrompt({
     character: activeChar,
@@ -119,14 +153,16 @@ export async function runDebateTurn(params: {
     facts,
     workingMessages,
     currentUserMessage,
-    config: DEFAULT_MEMORY_CONFIG,
+    config: memConfig,
   });
 
-  // Ensure even `short` characters have enough room (~45 words) for a coherent debate point
   const effectiveLength =
     activeChar.answer_length === 'short' ? 'medium' : activeChar.answer_length;
   const completion = await generateCharacterReply(assembled.messages, effectiveLength);
-  const debateMinWords = Math.max(45, ANSWER_LENGTH_WORD_LIMITS[activeChar.answer_length] ?? 50);
+  const debateMinWords = Math.max(
+    settings.debateMinTurnWords,
+    ANSWER_LENGTH_WORD_LIMITS[activeChar.answer_length] ?? 50
+  );
   const boundedReply = enforceWordLimit(
     completion.content,
     activeChar.answer_length,
@@ -156,7 +192,11 @@ export async function recordDebateInMemory(params: {
   const { characterA, characterB, topic, turns, scopeKey } = params;
   if (turns.length === 0) return;
 
+  const settings = await getAppSettings();
+  const memConfig = memoryConfigFromSettings(settings);
+
   const digest = turns
+    .slice(-12)
     .map((t) => `[R${t.round}] ${t.character_name}: ${clampTextToTokens(t.content, 36)}`)
     .join('\n');
 
@@ -180,7 +220,7 @@ export async function recordDebateInMemory(params: {
           role: 'user',
           author_id: 'debate-moderator',
           author_name: `Debate vs ${opponent.name}`,
-          content: clampTextToTokens(`Topic: "${topic}"\n${digest}`, 220),
+          content: clampTextToTokens(`Topic: "${topic}"\n${digest}`, 260),
           discord_message_id: null,
           reply_to_id: null,
           created_at: userTs,
@@ -205,7 +245,7 @@ export async function recordDebateInMemory(params: {
           getMemoryState(char.id, scopeKey),
           listActiveWorkingMessages(char.id, scopeKey),
         ]);
-        const trimAfterTurn = trimWorkingWindow(latestActive, DEFAULT_MEMORY_CONFIG);
+        const trimAfterTurn = trimWorkingWindow(latestActive, memConfig);
 
         let nextSummary = latestState.rolling_summary;
         let lastConsolidated = latestState.last_consolidated_at;
@@ -214,7 +254,7 @@ export async function recordDebateInMemory(params: {
             existingSummary: latestState.rolling_summary,
             evictedMessages: trimAfterTurn.evicted,
             characterName: char.name,
-            maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
+            maxSummaryTokens: memConfig.maxSummaryTokens,
           });
           await archiveMemoryMessages(
             trimAfterTurn.evicted.map((m) => m.id),
@@ -243,13 +283,16 @@ export async function recordDebateInMemory(params: {
 }
 
 export async function runCharacterDebate(params: {
+  debateId?: string;
   characterAId: string;
   characterBId: string;
   topic: string;
   rounds?: number;
   scopeKey?: string;
+  channelId?: string | null;
   stanceA?: string;
   stanceB?: string;
+  delayBetweenTurnsMs?: number;
   onTurnReady?: (turn: DebateTurn) => Promise<void> | void;
 }): Promise<DebateResult> {
   const cleanTopic = params.topic.trim();
@@ -260,52 +303,109 @@ export async function runCharacterDebate(params: {
     throw new Error('Select two different characters to debate.');
   }
 
-  const [characterA, characterB] = await Promise.all([
+  const [characterA, characterB, settings] = await Promise.all([
     getCharacter(params.characterAId),
     getCharacter(params.characterBId),
+    getAppSettings(),
   ]);
   if (!characterA || !characterB) {
     throw new Error('One or both debate characters were not found.');
   }
 
-  const rounds = clampDebateRounds(params.rounds);
+  const rounds = clampDebateRounds(
+    params.rounds,
+    settings.debateMaxRounds,
+    settings.debateDefaultRounds
+  );
   const scopeKey = params.scopeKey?.trim() || 'sim:debate';
+  const debateId = params.debateId || crypto.randomUUID();
+  const delayMs =
+    typeof params.delayBetweenTurnsMs === 'number'
+      ? Math.max(0, params.delayBetweenTurnsMs)
+      : params.channelId && params.channelId !== 'dm'
+        ? settings.debateDelayMs
+        : 0;
+
+  await startDebateSession({
+    id: debateId,
+    scopeKey,
+    channelId: params.channelId ?? null,
+    characterAName: characterA.name,
+    characterBName: characterB.name,
+    topic: cleanTopic,
+    totalRounds: rounds,
+  });
+
   const turns: DebateTurn[] = [];
   const startedAt = Date.now();
   let totalTokens = 0;
+  let halted = false;
+  let haltedBy: string | null = null;
 
-  for (let round = 1; round <= rounds; round++) {
-    for (const speaker of ['A', 'B'] as const) {
-      const turn = await runDebateTurn({
-        characterA,
-        characterB,
-        topic: cleanTopic,
-        round,
-        totalRounds: rounds,
-        speaker,
-        transcript: turns,
-        scopeKey,
-        stanceA: params.stanceA,
-        stanceB: params.stanceB,
-      });
-      turns.push(turn);
-      totalTokens += turn.total_tokens;
-      if (params.onTurnReady) {
-        await params.onTurnReady(turn);
+  try {
+    for (let round = 1; round <= rounds; round++) {
+      await updateDebateSessionRound(debateId, round);
+      for (const speaker of ['A', 'B'] as const) {
+        const preCheck = await isDebateHalted(debateId, scopeKey);
+        if (preCheck.halted) {
+          halted = true;
+          haltedBy = preCheck.haltedBy;
+          break;
+        }
+
+        const turn = await runDebateTurn({
+          characterA,
+          characterB,
+          topic: cleanTopic,
+          round,
+          totalRounds: rounds,
+          speaker,
+          transcript: turns,
+          scopeKey,
+          stanceA: params.stanceA,
+          stanceB: params.stanceB,
+        });
+
+        // Re-check immediately after LLM completion so /halt stops before posting to Discord
+        const postCheck = await isDebateHalted(debateId, scopeKey);
+        if (postCheck.halted) {
+          halted = true;
+          haltedBy = postCheck.haltedBy;
+          break;
+        }
+
+        turns.push(turn);
+        totalTokens += turn.total_tokens;
+        if (params.onTurnReady) {
+          await params.onTurnReady(turn);
+        }
+
+        const isLastTurn = round === rounds && speaker === 'B';
+        if (!isLastTurn && delayMs > 0) {
+          const sleepCheck = await interruptibleSleep(delayMs, debateId, scopeKey);
+          if (sleepCheck.halted) {
+            halted = true;
+            haltedBy = sleepCheck.haltedBy;
+            break;
+          }
+        }
       }
+      if (halted) break;
     }
+
+    await recordDebateInMemory({
+      characterA,
+      characterB,
+      topic: cleanTopic,
+      turns,
+      scopeKey,
+    });
+  } finally {
+    await finishDebateSession(debateId, halted ? 'halted' : 'completed', haltedBy);
   }
 
-  await recordDebateInMemory({
-    characterA,
-    characterB,
-    topic: cleanTopic,
-    turns,
-    scopeKey,
-  });
-
   return {
-    id: crypto.randomUUID(),
+    id: debateId,
     topic: cleanTopic,
     rounds,
     characterA,
@@ -313,5 +413,7 @@ export async function runCharacterDebate(params: {
     turns,
     totalLatencyMs: Date.now() - startedAt,
     totalTokens,
+    halted,
+    haltedBy,
   };
 }

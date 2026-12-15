@@ -1,4 +1,5 @@
 import {
+  getCachedPublicAppUrl,
   getChannelWebhook,
   recordWebhookMessage,
   upsertChannelWebhook,
@@ -155,12 +156,15 @@ export const SLASH_COMMANDS_PAYLOAD = [
       {
         type: 4, // INTEGER
         name: 'rounds',
-        description: 'Number of debate rounds (1-5, default 2)',
+        description: 'Number of debate rounds (up to your Web Settings limit)',
         required: false,
         min_value: 1,
-        max_value: 5,
       },
     ],
+  },
+  {
+    name: 'halt',
+    description: 'Stop the currently running character debate in this channel',
   },
   {
     type: 3, // MESSAGE Context Menu (Apps -> Reply to Character)
@@ -169,6 +173,10 @@ export const SLASH_COMMANDS_PAYLOAD = [
 ];
 
 export function getPublicAppBaseUrl(): string | null {
+  const runtimeOverride = getCachedPublicAppUrl().trim();
+  if (runtimeOverride && /^https?:\/\//i.test(runtimeOverride)) {
+    return runtimeOverride.replace(/\/+$/, '');
+  }
   const explicit = (process.env.APP_URL || '').trim();
   if (explicit && /^https?:\/\//i.test(explicit)) {
     return explicit.replace(/\/+$/, '');

@@ -196,4 +196,47 @@ export interface DebateResult {
   turns: DebateTurn[];
   totalLatencyMs: number;
   totalTokens: number;
+  halted?: boolean;
+  haltedBy?: string | null;
+}
+
+export interface AppSettings {
+  debateMaxRounds: number;
+  debateDefaultRounds: number;
+  debateMinTurnWords: number;
+  debateDelayMs: number;
+  tokenHarborBaseUrl: string;
+  tokenHarborModel: string;
+  aiTemperature: number;
+  aiTimeoutMs: number;
+  memoryMaxWorkingMessages: number;
+  memoryMaxWorkingTokens: number;
+  memoryMaxSummaryTokens: number;
+  memoryMaxStoredFacts: number;
+  memoryMaxInjectedFacts: number;
+  memoryMaxFactsTokens: number;
+  memoryMaxTotalInputTokens: number;
+  memoryConsolidationThreshold: number;
+  defaultGuildId: string;
+  discordTestChannelId: string;
+  publicAppUrl: string;
+  allowPlainMentionInDiscord: boolean;
+  quoteSlashTalkPrompt: boolean;
+  updated_at?: string;
+}
+
+export interface DebateSessionState {
+  id: string;
+  scope_key: string;
+  channel_id: string | null;
+  character_a_name: string;
+  character_b_name: string;
+  topic: string;
+  status: 'running' | 'halted' | 'completed';
+  halt_requested: boolean;
+  halted_by: string | null;
+  current_round: number;
+  total_rounds: number;
+  started_at: string;
+  updated_at: string;
 }

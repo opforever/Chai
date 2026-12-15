@@ -13,11 +13,14 @@ import {
   deleteCharacter,
   deleteCharacterDraft,
   findCharacterByName,
+  getActiveDebateSession,
+  getAppSettings,
   getChannelWebhook,
   getCharacter,
   getCharacterDraft,
   getWebhookMessageCharacter,
   listCharacters,
+  requestDebateHalt,
   updateCharacter,
 } from './db.js';
 import {
@@ -587,6 +590,7 @@ export async function handleDiscordInteraction(
         };
       }
 
+      const settings = await getAppSettings();
       return runCharacterReplyInteraction({
         interaction,
         char,
@@ -595,9 +599,48 @@ export async function handleDiscordInteraction(
         userId,
         username,
         userMessage,
-        quoteUserMessage: true,
+        quoteUserMessage: settings.quoteSlashTalkPrompt,
         scheduleBackground: options?.scheduleBackground,
       });
+    }
+
+    // 3b-bis. Top-level /halt command (stops any active debate in this channel)
+    if (commandName === 'halt') {
+      const scopeKey = `channel:${channelId}`;
+      const haltedSessions = await requestDebateHalt({
+        channelId: channelId === 'dm' ? null : channelId,
+        scopeKey,
+        haltedBy: username,
+      });
+
+      if (haltedSessions.length === 0) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content: 'No active debate is currently running in this channel.',
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
+      const first = haltedSessions[0];
+      await appendActivityLog({
+        level: 'info',
+        source: 'interaction',
+        title: `Debate halted by ${username}`,
+        detail: `Stopped ${first.character_a_name} vs ${first.character_b_name} at round ${first.current_round}/${first.total_rounds}`,
+        channel_id: channelId,
+        character_name: `${first.character_a_name} vs ${first.character_b_name}`,
+      });
+
+      return {
+        type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+        data: {
+          content:
+            `🛑 **Debate Halt Requested** by **${username}** — stopping **${first.character_a_name}** vs **${first.character_b_name}** ` +
+            `(Round ${first.current_round}/${first.total_rounds}).`,
+        },
+      };
     }
 
     // 3c. Top-level /debate command (two characters debating a topic)
@@ -608,7 +651,12 @@ export async function handleDiscordInteraction(
       const name1 = String(opts.character1 || '').trim();
       const name2 = String(opts.character2 || '').trim();
       const topic = String(opts.topic || '').trim();
-      const rounds = clampDebateRounds(opts.rounds);
+      const settings = await getAppSettings();
+      const rounds = clampDebateRounds(
+        opts.rounds,
+        settings.debateMaxRounds,
+        settings.debateDefaultRounds
+      );
 
       if (!name1 || !name2 || topic.length < 3) {
         return {
@@ -650,6 +698,22 @@ export async function handleDiscordInteraction(
       const botToken = process.env.DISCORD_BOT_TOKEN;
       const scopeKey = `channel:${channelId}`;
 
+      const activeExisting = await getActiveDebateSession({
+        channelId: channelId === 'dm' ? null : channelId,
+        scopeKey,
+      });
+      if (activeExisting) {
+        return {
+          type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
+          data: {
+            content:
+              `A debate (**${activeExisting.character_a_name}** vs **${activeExisting.character_b_name}**) is already running in this channel. ` +
+              `Run \`/halt\` first to stop it.`,
+            flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
+          },
+        };
+      }
+
       if (options?.scheduleBackground) {
         const task = (async () => {
           const startedAt = Date.now();
@@ -660,7 +724,7 @@ export async function handleDiscordInteraction(
                 content:
                   `🎙️ **Character Debate** — **${charA.name}** vs **${charB.name}**\n` +
                   `**Topic:** ${topic}\n` +
-                  `*${rounds} round${rounds === 1 ? '' : 's'} · Started by ${username}*`,
+                  `*${rounds} round${rounds === 1 ? '' : 's'} · Started by ${username} · Use \`/halt\` to stop early*`,
                 botToken,
               });
               void triggerChannelTyping(channelId, botToken);
@@ -672,6 +736,7 @@ export async function handleDiscordInteraction(
               topic,
               rounds,
               scopeKey,
+              channelId: channelId === 'dm' ? null : channelId,
               onTurnReady: async (turn) => {
                 if (!botToken || channelId === 'dm') return;
                 const turnChar = turn.speaker === 'A' ? charA : charB;
@@ -700,9 +765,12 @@ export async function handleDiscordInteraction(
             });
 
             if (botToken && channelId !== 'dm') {
+              const summaryBanner = result.halted
+                ? `🛑 **Debate Halted** — **${charA.name}** vs **${charB.name}** stopped by **${result.haltedBy || 'Moderator'}** (${result.turns.length} turn${result.turns.length === 1 ? '' : 's'} completed · ${result.totalLatencyMs}ms).`
+                : `🏁 **Debate Concluded** — **${charA.name}** vs **${charB.name}** (${result.turns.length} turns · ${result.totalLatencyMs}ms).`;
               await sendChannelReplyMessage({
                 channelId,
-                content: `🏁 **Debate Concluded** — **${charA.name}** vs **${charB.name}** (${result.turns.length} turns · ${result.totalLatencyMs}ms).`,
+                content: summaryBanner,
                 botToken,
               });
               if (appId) {

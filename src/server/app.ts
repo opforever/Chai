@@ -6,7 +6,7 @@ import {
   formatSpawnGreeting,
   resolveCharacterFromMessage,
 } from '../core/characterPrompt.js';
-import { DEFAULT_MEMORY_CONFIG } from '../core/memoryEngine.js';
+import { memoryConfigFromSettings } from '../core/settings.js';
 import type { AnswerLength, CharacterGender, FactCategory } from '../core/types.js';
 import {
   addMemoryFacts,
@@ -17,15 +17,24 @@ import {
   createCharacter,
   deleteCharacter,
   deleteMemoryFacts,
+  finishDebateSession,
+  getAppSettings,
   getCharacter,
   getSeedAvatarPathForCharacter,
   getStorageMode,
+  isDebateHalted,
+  listActiveDebateSessions,
   listActivityLogs,
   listAllScopeMessages,
   listCharacters,
   listScopesForCharacter,
+  requestDebateHalt,
+  resetAppSettings,
+  saveAppSettings,
   seedStarterCharacters,
+  startDebateSession,
   updateCharacter,
+  updateDebateSessionRound,
 } from './db.js';
 import {
   issueSessionToken,
@@ -64,6 +73,7 @@ import {
   runCronMemoryConsolidation,
 } from './memoryService.js';
 import {
+  getEffectiveTokenHarborConfig,
   getTokenHarborConfig,
   testTokenHarborConnection,
 } from './tokenHarbor.js';
@@ -106,10 +116,23 @@ function safeAvatarUrl(raw: unknown): string | null {
 
 async function resolveDefaultDiscordGuildId(botToken: string | undefined): Promise<string | null> {
   if (!botToken) return null;
+  const settings = await getAppSettings();
+  if (settings.defaultGuildId) return settings.defaultGuildId;
   const envGuild = (process.env.DISCORD_GUILD_ID || '').trim();
   if (envGuild) return envGuild;
   const guilds = await listBotGuilds(botToken);
   return guilds.length === 1 ? guilds[0].id : null;
+}
+
+function getNonSecretEnvDefaults() {
+  const thEnv = getTokenHarborConfig();
+  return {
+    tokenHarborBaseUrl: thEnv.baseUrl,
+    tokenHarborModel: thEnv.model,
+    defaultGuildId: (process.env.DISCORD_GUILD_ID || '').trim(),
+    discordTestChannelId: (process.env.channelid_to_test_in || '').trim(),
+    publicAppUrl: (process.env.APP_URL || '').trim().replace(/\/+$/, ''),
+  };
 }
 
 function safeTimingEqual(a: string, b: string): boolean {
@@ -134,8 +157,11 @@ export function createApiApp() {
 
   // Health & Environment Status (never exposes secret values)
   app.get('/api/health', async (_req: Request, res: Response) => {
-    const db = await checkDatabaseHealth();
-    const th = getTokenHarborConfig();
+    const [db, th, settings] = await Promise.all([
+      checkDatabaseHealth(),
+      getEffectiveTokenHarborConfig(),
+      getAppSettings(),
+    ]);
     const gw = getGatewayStatus();
     res.json({
       ok: db.ok,
@@ -145,6 +171,8 @@ export function createApiApp() {
         configured: Boolean(th.apiKey),
         baseUrl: th.baseUrl,
         model: th.model,
+        temperature: th.temperature,
+        timeoutMs: th.timeoutMs,
       },
       discord: {
         applicationIdConfigured: Boolean(process.env.DISCORD_APPLICATION_ID),
@@ -154,7 +182,13 @@ export function createApiApp() {
         gatewayTag: gw.tag,
         gatewayError: gw.lastError,
       },
-      memoryLimits: DEFAULT_MEMORY_CONFIG,
+      memoryLimits: memoryConfigFromSettings(settings),
+      debateSettings: {
+        maxRounds: settings.debateMaxRounds,
+        defaultRounds: settings.debateDefaultRounds,
+        minTurnWords: settings.debateMinTurnWords,
+        delayMs: settings.debateDelayMs,
+      },
     });
   });
 
@@ -249,19 +283,58 @@ export function createApiApp() {
     }
   });
 
+  // Runtime Application Settings (editable via Web Studio without redeploying)
+  app.get('/api/settings', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const settings = await getAppSettings();
+      res.json({ settings, envDefaults: getNonSecretEnvDefaults() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  const handleSaveSettings = async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const settings = await saveAppSettings(body);
+      res.json({ ok: true, settings, envDefaults: getNonSecretEnvDefaults() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  };
+  app.put('/api/settings', requireWebAdminAuth, handleSaveSettings);
+  app.patch('/api/settings', requireWebAdminAuth, handleSaveSettings);
+
+  app.post('/api/settings/reset', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const settings = await resetAppSettings();
+      res.json({ ok: true, settings, envDefaults: getNonSecretEnvDefaults() });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
   // List Discord servers the bot is currently in (for web character @role linking)
   app.get('/api/discord/guilds', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    const settings = await getAppSettings();
+    const defaultTestChannelId =
+      settings.discordTestChannelId || (process.env.channelid_to_test_in || '').trim() || null;
     const botToken = process.env.DISCORD_BOT_TOKEN;
     if (!botToken) {
-      res.json({ configured: false, guilds: [], defaultGuildId: null });
+      res.json({
+        configured: false,
+        guilds: [],
+        defaultGuildId: settings.defaultGuildId || null,
+        defaultTestChannelId,
+      });
       return;
     }
     const guilds = await listBotGuilds(botToken);
-    const envGuild = (process.env.DISCORD_GUILD_ID || '').trim();
+    const preferredGuild = settings.defaultGuildId || (process.env.DISCORD_GUILD_ID || '').trim();
     const defaultGuildId =
-      (envGuild && guilds.some((g) => g.id === envGuild) ? envGuild : null) ??
-      (guilds.length === 1 ? guilds[0].id : envGuild || null);
-    res.json({ configured: true, guilds, defaultGuildId });
+      (preferredGuild && guilds.some((g) => g.id === preferredGuild) ? preferredGuild : null) ??
+      (guilds.length === 1 ? guilds[0].id : preferredGuild || null);
+    res.json({ configured: true, guilds, defaultGuildId, defaultTestChannelId });
   });
 
   app.get('/api/discord/channels', requireWebAdminAuth, async (req: Request, res: Response) => {
@@ -716,14 +789,62 @@ export function createApiApp() {
     }
   });
 
-  // Character Debate Arena (Web Studio + Optional Discord Channel Broadcast)
+  // Character Debate Arena (Web Studio + Optional Discord Channel Broadcast + /halt)
+  app.get('/api/debate/active', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    try {
+      const debates = await listActiveDebateSessions();
+      res.json({ debates });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/debate/halt', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as Record<string, unknown>;
+      const debateId = typeof body.debateId === 'string' && body.debateId.trim() ? body.debateId.trim() : null;
+      const channelId =
+        typeof body.discordChannelId === 'string' && body.discordChannelId.trim()
+          ? body.discordChannelId.trim()
+          : typeof body.channelId === 'string' && body.channelId.trim()
+            ? body.channelId.trim()
+            : null;
+      const scopeKey =
+        typeof body.scopeKey === 'string' && body.scopeKey.trim()
+          ? body.scopeKey.trim()
+          : channelId
+            ? `channel:${channelId}`
+            : null;
+
+      const haltedSessions = await requestDebateHalt({
+        debateId,
+        channelId,
+        scopeKey,
+        haltedBy: 'Web Studio',
+      });
+
+      res.json({
+        ok: true,
+        haltedCount: haltedSessions.length,
+        haltedSessions,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
   app.post('/api/debate', requireWebAdminAuth, async (req: Request, res: Response) => {
     try {
       const body = req.body as Record<string, unknown>;
       const characterAId = typeof body.characterAId === 'string' ? body.characterAId : '';
       const characterBId = typeof body.characterBId === 'string' ? body.characterBId : '';
       const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
-      const rounds = clampDebateRounds(body.rounds);
+      const settings = await getAppSettings();
+      const rounds = clampDebateRounds(
+        body.rounds,
+        settings.debateMaxRounds,
+        settings.debateDefaultRounds
+      );
       const stanceA = typeof body.stanceA === 'string' ? body.stanceA.trim() : undefined;
       const stanceB = typeof body.stanceB === 'string' ? body.stanceB.trim() : undefined;
       const discordChannelId =
@@ -753,7 +874,7 @@ export function createApiApp() {
             channelId: discordChannelId,
             content:
               `🎙️ **Character Debate** — **${charA.name}** vs **${charB.name}**\n` +
-              `**Topic:** ${topic}\n*${rounds} round${rounds === 1 ? '' : 's'} · Launched from Studio*`,
+              `**Topic:** ${topic}\n*${rounds} round${rounds === 1 ? '' : 's'} · Launched from Studio · Use \`/halt\` to stop early*`,
             botToken,
           });
         }
@@ -765,6 +886,7 @@ export function createApiApp() {
         topic,
         rounds,
         scopeKey,
+        channelId: discordChannelId,
         stanceA,
         stanceB,
         onTurnReady: async (turn) => {
@@ -785,9 +907,12 @@ export function createApiApp() {
       });
 
       if (discordChannelId && botToken) {
+        const summaryBanner = result.halted
+          ? `🛑 **Debate Halted** — **${result.characterA.name}** vs **${result.characterB.name}** stopped by **${result.haltedBy || 'Moderator'}** (${result.turns.length} turns · ${result.totalLatencyMs}ms).`
+          : `🏁 **Debate Concluded** — **${result.characterA.name}** vs **${result.characterB.name}** (${result.turns.length} turns · ${result.totalLatencyMs}ms).`;
         await sendChannelReplyMessage({
           channelId: discordChannelId,
-          content: `🏁 **Debate Concluded** — **${result.characterA.name}** vs **${result.characterB.name}** (${result.turns.length} turns · ${result.totalLatencyMs}ms).`,
+          content: summaryBanner,
           botToken,
         });
       }
@@ -810,7 +935,12 @@ export function createApiApp() {
       const characterAId = typeof body.characterAId === 'string' ? body.characterAId : '';
       const characterBId = typeof body.characterBId === 'string' ? body.characterBId : '';
       const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
-      const totalRounds = clampDebateRounds(body.totalRounds);
+      const settings = await getAppSettings();
+      const totalRounds = clampDebateRounds(
+        body.totalRounds,
+        settings.debateMaxRounds,
+        settings.debateDefaultRounds
+      );
       const round = Math.max(1, Math.min(totalRounds, Number(body.round) || 1));
       const speaker = body.speaker === 'B' ? 'B' : 'A';
       const transcript = Array.isArray(body.transcript) ? body.transcript : [];
@@ -821,6 +951,10 @@ export function createApiApp() {
           ? body.discordChannelId.trim()
           : null;
       const announceOpener = Boolean(body.announceOpener);
+      const debateId =
+        typeof body.debateId === 'string' && body.debateId.trim()
+          ? body.debateId.trim()
+          : crypto.randomUUID();
       const scopeKey =
         typeof body.scopeKey === 'string' && body.scopeKey.trim()
           ? body.scopeKey.trim()
@@ -846,13 +980,33 @@ export function createApiApp() {
         return;
       }
 
+      if (announceOpener) {
+        await startDebateSession({
+          id: debateId,
+          scopeKey,
+          channelId: discordChannelId,
+          characterAName: characterA.name,
+          characterBName: characterB.name,
+          topic,
+          totalRounds,
+        });
+      } else {
+        await updateDebateSessionRound(debateId, round);
+      }
+
+      const preHalt = await isDebateHalted(debateId, scopeKey);
+      if (preHalt.halted) {
+        res.json({ halted: true, haltedBy: preHalt.haltedBy, debateId });
+        return;
+      }
+
       const botToken = process.env.DISCORD_BOT_TOKEN;
       if (announceOpener && discordChannelId && botToken) {
         await sendChannelReplyMessage({
           channelId: discordChannelId,
           content:
             `🎙️ **Character Debate** — **${characterA.name}** vs **${characterB.name}**\n` +
-            `**Topic:** ${topic}\n*${totalRounds} round${totalRounds === 1 ? '' : 's'} · Launched from Studio*`,
+            `**Topic:** ${topic}\n*${totalRounds} round${totalRounds === 1 ? '' : 's'} · Launched from Studio · Use \`/halt\` to stop early*`,
           botToken,
         });
       }
@@ -870,6 +1024,12 @@ export function createApiApp() {
         stanceB,
       });
 
+      const postHalt = await isDebateHalted(debateId, scopeKey);
+      if (postHalt.halted) {
+        res.json({ halted: true, haltedBy: postHalt.haltedBy, debateId });
+        return;
+      }
+
       if (discordChannelId && botToken) {
         const turnChar = speaker === 'A' ? characterA : characterB;
         await sendCharacterWebhookMessage({
@@ -884,7 +1044,7 @@ export function createApiApp() {
         });
       }
 
-      res.json({ turn });
+      res.json({ turn, debateId, halted: false });
     } catch (err) {
       const msg = (err as Error).message;
       const status = /TOKENHARBOR_API_KEY/i.test(msg) ? 503 : 500;
@@ -895,6 +1055,9 @@ export function createApiApp() {
   app.post('/api/debate/finalize', requireWebAdminAuth, async (req: Request, res: Response) => {
     try {
       const body = req.body as Record<string, unknown>;
+      const debateId = typeof body.debateId === 'string' && body.debateId.trim() ? body.debateId.trim() : null;
+      const halted = Boolean(body.halted);
+      const haltedBy = typeof body.haltedBy === 'string' && body.haltedBy.trim() ? body.haltedBy.trim() : null;
       const characterAId = typeof body.characterAId === 'string' ? body.characterAId : '';
       const characterBId = typeof body.characterBId === 'string' ? body.characterBId : '';
       const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
@@ -928,11 +1091,18 @@ export function createApiApp() {
         scopeKey,
       });
 
+      if (debateId) {
+        await finishDebateSession(debateId, halted ? 'halted' : 'completed', haltedBy);
+      }
+
       const botToken = process.env.DISCORD_BOT_TOKEN;
       if (discordChannelId && botToken) {
+        const banner = halted
+          ? `🛑 **Debate Halted** — **${characterA.name}** vs **${characterB.name}** stopped${haltedBy ? ` by **${haltedBy}**` : ''} (${turns.length} turns · ${totalLatencyMs}ms).`
+          : `🏁 **Debate Concluded** — **${characterA.name}** vs **${characterB.name}** (${turns.length} turns · ${totalLatencyMs}ms).`;
         await sendChannelReplyMessage({
           channelId: discordChannelId,
-          content: `🏁 **Debate Concluded** — **${characterA.name}** vs **${characterB.name}** (${turns.length} turns · ${totalLatencyMs}ms).`,
+          content: banner,
           botToken,
         });
       }
@@ -940,7 +1110,9 @@ export function createApiApp() {
       await appendActivityLog({
         level: 'info',
         source: discordChannelId ? 'webhook' : 'system',
-        title: `Debate: ${characterA.name} vs ${characterB.name}`,
+        title: halted
+          ? `Debate halted: ${characterA.name} vs ${characterB.name}`
+          : `Debate: ${characterA.name} vs ${characterB.name}`,
         detail: `Topic: "${topic}" (${turns.length} turns)`,
         channel_id: discordChannelId,
         character_name: `${characterA.name} vs ${characterB.name}`,

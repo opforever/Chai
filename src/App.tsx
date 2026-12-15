@@ -1,6 +1,18 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Activity, Bot, LogOut, Menu, MessageSquare, Plus, Server, Swords, Users, X } from 'lucide-react';
-import type { Character } from './core/types';
+import {
+  Activity,
+  Bot,
+  LogOut,
+  Menu,
+  MessageSquare,
+  Plus,
+  Server,
+  Settings,
+  Swords,
+  Users,
+  X,
+} from 'lucide-react';
+import type { AppSettings, Character } from './core/types';
 import { AuthGate } from './components/AuthGate';
 import { CharacterInspectModal } from './components/CharacterInspectModal';
 import { CharactersView } from './components/CharactersView';
@@ -11,10 +23,11 @@ import {
 import { DebateView } from './components/DebateView';
 import { DeployIntegrationsView } from './components/DeployIntegrationsView';
 import { LogsGatewayView } from './components/LogsGatewayView';
+import { SettingsView } from './components/SettingsView';
 import { SimulatorMemoryView } from './components/SimulatorMemoryView';
 import { apiFetch, setAuthToken, setOnUnauthorized } from './lib/apiClient';
 
-type ActiveTab = 'characters' | 'simulator' | 'debate' | 'logs' | 'deploy';
+type ActiveTab = 'characters' | 'simulator' | 'debate' | 'logs' | 'settings' | 'deploy';
 
 export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
@@ -35,6 +48,8 @@ export default function App() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [discordGuilds, setDiscordGuilds] = useState<DiscordGuildOption[]>([]);
   const [defaultGuildId, setDefaultGuildId] = useState<string | null>(null);
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const [envDefaultModel, setEnvDefaultModel] = useState<string>('deepseek-v4.1-flash:free');
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -86,12 +101,27 @@ export default function App() {
     }
   }, [selectedCharacterId]);
 
+  const loadSettings = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/settings');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.settings) setAppSettings(data.settings as AppSettings);
+      if (data.envDefaults?.tokenHarborModel) {
+        setEnvDefaultModel(String(data.envDefaults.tokenHarborModel));
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     if (authenticated) {
       void loadCharacters();
       void loadDiscordGuilds();
+      void loadSettings();
     }
-  }, [authenticated, loadCharacters, loadDiscordGuilds]);
+  }, [authenticated, loadCharacters, loadDiscordGuilds, loadSettings]);
 
   const handleAuthenticated = (token: string) => {
     setAuthToken(token);
@@ -193,6 +223,7 @@ export default function App() {
     { id: 'simulator', label: 'Simulator & Memory', icon: MessageSquare },
     { id: 'debate', label: 'Debate Arena', icon: Swords },
     { id: 'logs', label: 'Logs & Gateway', icon: Activity },
+    { id: 'settings', label: 'Settings', icon: Settings },
     { id: 'deploy', label: 'Vercel & Supabase', icon: Server },
   ];
 
@@ -201,6 +232,7 @@ export default function App() {
     simulator: 'Simulator & Memory',
     debate: 'Debate Arena',
     logs: 'Logs & Live Gateway',
+    settings: 'Runtime Settings',
     deploy: 'Deploy & Setup',
   };
 
@@ -269,7 +301,7 @@ export default function App() {
           <div className="text-xs text-slate-400 space-y-1">
             <div className="font-medium text-slate-300">Active Engine</div>
             <div className="font-mono text-[11px] text-slate-500 truncate">
-              deepseek-v4.1-flash:free
+              {appSettings?.tokenHarborModel || envDefaultModel}
             </div>
           </div>
           <button
@@ -363,10 +395,23 @@ export default function App() {
               characters={characters}
               discordGuilds={discordGuilds}
               defaultGuildId={defaultGuildId}
+              settings={appSettings}
+              onOpenSettings={() => setActiveTab('settings')}
             />
           )}
 
           {activeTab === 'logs' && <LogsGatewayView />}
+
+          {activeTab === 'settings' && (
+            <SettingsView
+              discordGuilds={discordGuilds}
+              onSettingsUpdated={(next, envDefs) => {
+                setAppSettings(next);
+                if (next.defaultGuildId) setDefaultGuildId(next.defaultGuildId);
+                if (envDefs?.tokenHarborModel) setEnvDefaultModel(envDefs.tokenHarborModel);
+              }}
+            />
+          )}
 
           {activeTab === 'deploy' && <DeployIntegrationsView />}
         </main>

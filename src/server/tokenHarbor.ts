@@ -10,6 +10,7 @@ import {
   compactSummaryFallback,
   DEFAULT_MEMORY_CONFIG,
 } from '../core/memoryEngine.js';
+import { getAppSettings } from './db.js';
 
 const DEFAULT_BASE_URL = 'https://tokenharbor.ai/v1';
 const DEFAULT_MODEL = 'deepseek-v4.1-flash:free';
@@ -25,6 +26,20 @@ export function getTokenHarborConfig(): TokenHarborConfig {
     apiKey: (process.env.TOKENHARBOR_API_KEY || '').trim(),
     baseUrl: (process.env.TOKENHARBOR_BASE_URL || DEFAULT_BASE_URL).replace(/\/+$/, ''),
     model: (process.env.TOKENHARBOR_MODEL || DEFAULT_MODEL).trim(),
+  };
+}
+
+export async function getEffectiveTokenHarborConfig(): Promise<
+  TokenHarborConfig & { temperature: number; timeoutMs: number }
+> {
+  const envCfg = getTokenHarborConfig();
+  const settings = await getAppSettings();
+  return {
+    apiKey: envCfg.apiKey,
+    baseUrl: (settings.tokenHarborBaseUrl || envCfg.baseUrl).replace(/\/+$/, ''),
+    model: settings.tokenHarborModel || envCfg.model,
+    temperature: settings.aiTemperature,
+    timeoutMs: settings.aiTimeoutMs,
   };
 }
 
@@ -45,7 +60,7 @@ export async function callTokenHarborChat(params: {
   temperature?: number;
   timeoutMs?: number;
 }): Promise<TokenHarborCompletionResult> {
-  const cfg = getTokenHarborConfig();
+  const cfg = await getEffectiveTokenHarborConfig();
   if (!cfg.apiKey) {
     throw new Error(
       'TOKENHARBOR_API_KEY is not configured. Add it to your server environment variables.'
@@ -58,7 +73,7 @@ export async function callTokenHarborChat(params: {
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? 12_000);
+    const timer = setTimeout(() => controller.abort(), params.timeoutMs ?? cfg.timeoutMs);
 
     try {
       const response = await fetch(`${cfg.baseUrl}/chat/completions`, {
@@ -140,12 +155,13 @@ export async function generateCharacterReply(
   messages: ChatCompletionMessage[],
   answerLength: AnswerLength
 ): Promise<TokenHarborCompletionResult> {
+  const cfg = await getEffectiveTokenHarborConfig();
   const maxTokens = ANSWER_LENGTH_TOKEN_CAPS[answerLength] ?? 160;
   return callTokenHarborChat({
     messages,
     maxTokens,
-    temperature: 0.85,
-    timeoutMs: 12_000,
+    temperature: cfg.temperature,
+    timeoutMs: cfg.timeoutMs,
   });
 }
 
@@ -281,7 +297,7 @@ export async function testTokenHarborConnection(): Promise<{
   latencyMs?: number;
   error?: string;
 }> {
-  const cfg = getTokenHarborConfig();
+  const cfg = await getEffectiveTokenHarborConfig();
   if (!cfg.apiKey) {
     return {
       ok: false,

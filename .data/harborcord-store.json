@@ -1,6 +1,30 @@
 {
   "characters": [
     {
+      "id": "234743b4-a34e-480d-ba89-f0ffa20f96b7",
+      "creator_user_id": "user-99",
+      "creator_username": "husSON",
+      "guild_id": "guild-test",
+      "name": "TestBotChar",
+      "avatar_url": null,
+      "personality_traits": [
+        "witty",
+        "bold"
+      ],
+      "gender": "Non-binary",
+      "appearance": "Neon visor and dark trench",
+      "backstory": "Guardian of the relay core.",
+      "answer_length": "short",
+      "nsfw_enabled": false,
+      "speaking_style": "",
+      "example_dialogue": "",
+      "custom_instructions": "",
+      "discord_role_id": null,
+      "is_public": true,
+      "created_at": "2026-12-15T13:15:37.805Z",
+      "updated_at": "2026-12-15T13:15:37.805Z"
+    },
+    {
       "id": "00000000-0000-4000-8000-000000000001",
       "creator_user_id": "system-seed",
       "creator_username": "HarborCord",
@@ -86,32 +110,82 @@
       "guild_id": "guild-summon-1",
       "webhook_id": "wh-1",
       "webhook_token": "wh-tok-1",
-      "active_character_id": "9e7deaa7-2c1f-4b63-861c-aa63f18c8aee",
+      "active_character_id": "eb594ea2-467d-4e8f-b45f-e7211369c6a7",
       "created_at": "2026-12-15T10:33:58.810Z",
-      "updated_at": "2026-12-15T12:54:03.411Z"
+      "updated_at": "2026-12-15T13:23:52.153Z"
     },
     {
       "channel_id": "ch-noise-1",
       "guild_id": "g-noise-1",
       "webhook_id": "wh-n1",
       "webhook_token": "tok-n1",
-      "active_character_id": "ed4542cf-6c61-4847-a40f-58c7c8d172af",
+      "active_character_id": "fc5d4952-4820-40ec-9240-d82bd05d7d45",
       "created_at": "2026-12-15T12:53:42.903Z",
-      "updated_at": "2026-12-15T12:54:04.500Z"
+      "updated_at": "2026-12-15T13:23:53.249Z"
     },
     {
       "channel_id": "ch-debate-1",
       "guild_id": "g-debate-1",
       "webhook_id": "wh-deb-1",
       "webhook_token": "tok-deb-1",
-      "active_character_id": "677cf10d-0fff-46b6-a33f-9b716b03345a",
+      "active_character_id": "42015e04-2cd9-46c9-82da-2d485e4b1407",
       "created_at": "2026-12-15T12:53:42.913Z",
-      "updated_at": "2026-12-15T12:54:04.510Z"
+      "updated_at": "2026-12-15T13:23:53.675Z"
+    },
+    {
+      "channel_id": "ch-halt-1",
+      "guild_id": "g-halt-1",
+      "webhook_id": "wh-h1",
+      "webhook_token": "tok-h1",
+      "active_character_id": "48647106-d661-4f3a-8135-746ab53878e5",
+      "created_at": "2026-12-15T13:21:08.698Z",
+      "updated_at": "2026-12-15T13:23:53.721Z"
     }
   ],
   "webhookMessages": [],
   "memoryStates": [],
   "memoryMessages": [],
   "memoryFacts": [],
-  "activityLogs": []
+  "activityLogs": [],
+  "settings": {
+    "debateMaxRounds": 25,
+    "debateDefaultRounds": 3,
+    "debateMinTurnWords": 55,
+    "debateDelayMs": 400,
+    "tokenHarborBaseUrl": "",
+    "tokenHarborModel": "",
+    "aiTemperature": 0.85,
+    "aiTimeoutMs": 15000,
+    "memoryMaxWorkingMessages": 36,
+    "memoryMaxWorkingTokens": 9000,
+    "memoryMaxSummaryTokens": 1800,
+    "memoryMaxStoredFacts": 120,
+    "memoryMaxInjectedFacts": 20,
+    "memoryMaxFactsTokens": 1200,
+    "memoryMaxTotalInputTokens": 16000,
+    "memoryConsolidationThreshold": 6,
+    "defaultGuildId": "",
+    "discordTestChannelId": "",
+    "publicAppUrl": "",
+    "allowPlainMentionInDiscord": true,
+    "quoteSlashTalkPrompt": true,
+    "updated_at": "2026-12-15T13:23:53.749Z"
+  },
+  "debateSessions": [
+    {
+      "id": "00000000-0000-4000-8000-000000000777",
+      "scope_key": "sim:debate",
+      "channel_id": null,
+      "character_a_name": "HaltTesterA",
+      "character_b_name": "HaltTesterB",
+      "topic": "Testing Web Studio Halt",
+      "status": "halted",
+      "halt_requested": true,
+      "halted_by": "Web Studio",
+      "current_round": 1,
+      "total_rounds": 12,
+      "started_at": "2026-12-15T13:23:53.733Z",
+      "updated_at": "2026-12-15T13:23:53.738Z"
+    }
+  ]
 }

@@ -1,6 +1,7 @@
 import { resolveCharacterFromMessage } from '../core/characterPrompt.js';
 import {
   appendActivityLog,
+  getAppSettings,
   getChannelWebhook,
   getWebhookMessageCharacter,
   hasProcessedDiscordMessage,
@@ -97,15 +98,25 @@ export async function handleDiscordMessageEvent(
     }
   }
 
-  const channelHook = await getChannelWebhook(event.channel_id);
+  const [channelHook, settings] = await Promise.all([
+    getChannelWebhook(event.channel_id),
+    getAppSettings(),
+  ]);
 
-  const match = resolveCharacterFromMessage({
+  const rawMatch = resolveCharacterFromMessage({
     content: event.content,
     characters,
     repliedCharacterId,
     activeChannelCharacterId: channelHook?.active_character_id ?? null,
     botUserId: event.bot_user_id ?? process.env.DISCORD_APPLICATION_ID ?? null,
   });
+
+  const match =
+    rawMatch &&
+    rawMatch.matchType === 'name_mention' &&
+    !settings.allowPlainMentionInDiscord
+      ? null
+      : rawMatch;
 
   if (!match) {
     const botId = event.bot_user_id ?? process.env.DISCORD_APPLICATION_ID ?? null;

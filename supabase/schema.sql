@@ -152,6 +152,33 @@ create table if not exists public.activity_logs (
 create index if not exists idx_activity_logs_created
   on public.activity_logs (created_at desc);
 
+-- 8. Runtime Application Settings (changeable in Web Dashboard without redeploying)
+create table if not exists public.app_settings (
+  id text primary key,
+  settings jsonb not null default '{}'::jsonb,
+  updated_at timestamptz not null default now()
+);
+
+-- 9. Active Debate Sessions (supports cross-instance /halt on Vercel & Discord)
+create table if not exists public.debate_sessions (
+  id uuid primary key default gen_random_uuid(),
+  scope_key text not null,
+  channel_id text,
+  character_a_name text not null,
+  character_b_name text not null,
+  topic text not null,
+  status text not null default 'running' check (status in ('running', 'halted', 'completed')),
+  halt_requested boolean not null default false,
+  halted_by text,
+  current_round integer not null default 1,
+  total_rounds integer not null default 1,
+  started_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_debate_sessions_scope
+  on public.debate_sessions (scope_key, status, updated_at desc);
+
 -- Enable RLS (Server uses service_role key; public anon access denied by default)
 alter table public.characters enable row level security;
 alter table public.character_drafts enable row level security;
@@ -161,6 +188,8 @@ alter table public.memory_states enable row level security;
 alter table public.memory_messages enable row level security;
 alter table public.memory_facts enable row level security;
 alter table public.activity_logs enable row level security;
+alter table public.app_settings enable row level security;
+alter table public.debate_sessions enable row level security;
 
 -- Ensure service_role always has full privileges on public schema tables & sequences
 grant usage on schema public to service_role;

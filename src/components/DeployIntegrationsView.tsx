@@ -213,7 +213,7 @@ export function DeployIntegrationsView() {
               htmlFor="discord-guild-id"
               className="block text-xs font-medium text-slate-300"
             >
-              Register Commands (<code className="text-slate-200">/talk</code>, <code className="text-slate-200">/debate</code>, <code className="text-slate-200">/character ...</code>, autocomplete &amp; Right-Click <code className="text-slate-200">Reply to Character</code>)
+              Register Commands (<code className="text-slate-200">/talk</code>, <code className="text-slate-200">/debate</code>, <code className="text-slate-200">/halt</code>, <code className="text-slate-200">/character ...</code>, autocomplete &amp; Right-Click <code className="text-slate-200">Reply to Character</code>)
             </label>
             <div className="flex items-center gap-2">
               <input
@@ -244,6 +244,7 @@ export function DeployIntegrationsView() {
             <p>
               <code className="text-slate-300">/talk</code>,{' '}
               <code className="text-slate-300">/debate</code>,{' '}
+              <code className="text-slate-300">/halt</code>,{' '}
               <code className="text-slate-300">/character create|summon|chat|info|memory|list</code>,
               and <strong className="text-slate-200">Apps → Reply to Character</strong> all run 100%
               on Vercel with zero external server.

@@ -1,10 +1,10 @@
 import { buildCharacterSystemPrompt, enforceWordLimit } from '../core/characterPrompt.js';
 import {
   assemblePromptContext,
-  DEFAULT_MEMORY_CONFIG,
   evictExcessFacts,
   trimWorkingWindow,
 } from '../core/memoryEngine.js';
+import { memoryConfigFromSettings } from '../core/settings.js';
 import type { MemorySnapshot } from '../core/types.js';
 import {
   addMemoryFacts,
@@ -12,6 +12,7 @@ import {
   appendMemoryMessage,
   archiveMemoryMessages,
   deleteMemoryFacts,
+  getAppSettings,
   getCharacter,
   getMemoryState,
   listActiveMemoryScopes,
@@ -30,9 +31,13 @@ export async function getMemorySnapshot(
   characterId: string,
   scopeKey: string
 ): Promise<MemorySnapshot | null> {
-  const character = await getCharacter(characterId);
+  const [character, settings] = await Promise.all([
+    getCharacter(characterId),
+    getAppSettings(),
+  ]);
   if (!character) return null;
 
+  const memConfig = memoryConfigFromSettings(settings);
   const [state, workingMessages, facts] = await Promise.all([
     getMemoryState(characterId, scopeKey),
     listActiveWorkingMessages(characterId, scopeKey),
@@ -45,7 +50,7 @@ export async function getMemorySnapshot(
     facts,
     workingMessages,
     currentUserMessage: { authorName: 'User', content: '' },
-    config: DEFAULT_MEMORY_CONFIG,
+    config: memConfig,
   });
 
   return {
@@ -63,9 +68,13 @@ export async function consolidateScopeMemory(
   scopeKey: string,
   force = false
 ): Promise<MemorySnapshot | null> {
-  const character = await getCharacter(characterId);
+  const [character, settings] = await Promise.all([
+    getCharacter(characterId),
+    getAppSettings(),
+  ]);
   if (!character) return null;
 
+  const memConfig = memoryConfigFromSettings(settings);
   const [state, activeMessages, facts] = await Promise.all([
     getMemoryState(characterId, scopeKey),
     listActiveWorkingMessages(characterId, scopeKey),
@@ -73,7 +82,7 @@ export async function consolidateScopeMemory(
   ]);
 
   let updatedState = state;
-  const trimResult = trimWorkingWindow(activeMessages, DEFAULT_MEMORY_CONFIG);
+  const trimResult = trimWorkingWindow(activeMessages, memConfig);
 
   const shouldCompact =
     trimResult.evicted.length > 0 ||
@@ -89,7 +98,7 @@ export async function consolidateScopeMemory(
       existingSummary: state.rolling_summary,
       evictedMessages: toEvict,
       characterName: character.name,
-      maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
+      maxSummaryTokens: memConfig.maxSummaryTokens,
     });
 
     await archiveMemoryMessages(
@@ -104,7 +113,7 @@ export async function consolidateScopeMemory(
   }
 
   // Enforce Tier 3 fact store ceiling
-  const { evictedIds } = evictExcessFacts(facts, DEFAULT_MEMORY_CONFIG.maxStoredFacts);
+  const { evictedIds } = evictExcessFacts(facts, memConfig.maxStoredFacts);
   if (evictedIds.length > 0) {
     await deleteMemoryFacts(evictedIds);
   }
@@ -141,11 +150,15 @@ export async function chatWithCharacter(params: {
     usage: ChatTurnResult['usage'];
   }) => Promise<void> | void;
 }): Promise<ChatTurnResult> {
-  const character = await getCharacter(params.characterId);
+  const [character, settings] = await Promise.all([
+    getCharacter(params.characterId),
+    getAppSettings(),
+  ]);
   if (!character) {
     throw new Error('Character not found.');
   }
 
+  const memConfig = memoryConfigFromSettings(settings);
   const cleanInput = params.content.trim();
   if (!cleanInput) {
     throw new Error('Message content cannot be empty.');
@@ -167,7 +180,7 @@ export async function chatWithCharacter(params: {
       authorName: params.authorName,
       content: cleanInput,
     },
-    config: DEFAULT_MEMORY_CONFIG,
+    config: memConfig,
   });
 
   if (assembled.injectedFacts.length > 0) {
@@ -225,7 +238,7 @@ export async function chatWithCharacter(params: {
       getMemoryState(character.id, params.scopeKey),
       listActiveWorkingMessages(character.id, params.scopeKey),
     ]);
-    const trimAfterTurn = trimWorkingWindow(latestActive, DEFAULT_MEMORY_CONFIG);
+    const trimAfterTurn = trimWorkingWindow(latestActive, memConfig);
 
     const compactionPromise =
       trimAfterTurn.evicted.length > 0
@@ -233,7 +246,7 @@ export async function chatWithCharacter(params: {
             existingSummary: latestState.rolling_summary,
             evictedMessages: trimAfterTurn.evicted,
             characterName: character.name,
-            maxSummaryTokens: DEFAULT_MEMORY_CONFIG.maxSummaryTokens,
+            maxSummaryTokens: memConfig.maxSummaryTokens,
           })
         : Promise.resolve(latestState.rolling_summary);
 
@@ -274,7 +287,7 @@ export async function chatWithCharacter(params: {
       const allFacts = await listMemoryFacts(character.id, params.scopeKey);
       const { evictedIds } = evictExcessFacts(
         allFacts,
-        DEFAULT_MEMORY_CONFIG.maxStoredFacts
+        memConfig.maxStoredFacts
       );
       if (evictedIds.length > 0) {
         await deleteMemoryFacts(evictedIds);

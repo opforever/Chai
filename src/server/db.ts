@@ -6,10 +6,12 @@ import type {
   ActivityLogEntry,
   ActivityLogLevel,
   ActivityLogSource,
+  AppSettings,
   ChannelWebhookRecord,
   Character,
   CharacterCreateInput,
   CharacterDraft,
+  DebateSessionState,
   FactCategory,
   MemoryFact,
   MemoryMessage,
@@ -17,6 +19,7 @@ import type {
   WebhookMessageRecord,
 } from '../core/types.js';
 import { estimateTokens, isNearDuplicateFact } from '../core/memoryEngine.js';
+import { DEFAULT_APP_SETTINGS, sanitizeAppSettings } from '../core/settings.js';
 
 export type StorageMode = 'supabase' | 'local-file' | 'memory';
 
@@ -29,6 +32,8 @@ interface LocalStoreData {
   memoryMessages: MemoryMessage[];
   memoryFacts: MemoryFact[];
   activityLogs?: ActivityLogEntry[];
+  settings?: AppSettings;
+  debateSessions?: DebateSessionState[];
 }
 
 const DEFAULT_SEED_CHARACTERS: Character[] = [
@@ -116,6 +121,8 @@ function createInitialStore(): LocalStoreData {
     memoryMessages: [],
     memoryFacts: [],
     activityLogs: [],
+    settings: { ...DEFAULT_APP_SETTINGS },
+    debateSessions: [],
   };
 }
 
@@ -243,6 +250,8 @@ function readLocalStore(): LocalStoreData {
       memoryMessages: parsed.memoryMessages ?? [],
       memoryFacts: parsed.memoryFacts ?? [],
       activityLogs: parsed.activityLogs ?? [],
+      settings: sanitizeAppSettings(parsed.settings, DEFAULT_APP_SETTINGS),
+      debateSessions: parsed.debateSessions ?? [],
     };
   } catch {
     if (!inMemoryStore) inMemoryStore = createInitialStore();
@@ -1202,4 +1211,407 @@ export async function clearActivityLogs(): Promise<void> {
   } catch {
     // Non-fatal
   }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime Application Settings (Editable via Web Studio without Redeploy)
+// ---------------------------------------------------------------------------
+
+const SETTINGS_ROW_ID = 'default';
+const SETTINGS_SENTINEL_ID = '00000000-0000-4000-8000-000000000099';
+const SETTINGS_SENTINEL_USER = '__harborcord_settings__';
+const SETTINGS_CACHE_TTL_MS = 4000;
+
+let cachedSettings: { value: AppSettings; fetchedAt: number } | null = null;
+let cachedPublicAppUrl = '';
+
+export function getCachedPublicAppUrl(): string {
+  return cachedPublicAppUrl || cachedSettings?.value.publicAppUrl || '';
+}
+
+export function invalidateSettingsCache(): void {
+  cachedSettings = null;
+}
+
+export async function getAppSettings(): Promise<AppSettings> {
+  if (getStorageMode() !== 'supabase') {
+    const store = readLocalStore();
+    const resolved = sanitizeAppSettings(store.settings, DEFAULT_APP_SETTINGS);
+    cachedPublicAppUrl = resolved.publicAppUrl;
+    return resolved;
+  }
+
+  const now = Date.now();
+  if (cachedSettings && now - cachedSettings.fetchedAt < SETTINGS_CACHE_TTL_MS) {
+    return cachedSettings.value;
+  }
+
+  try {
+    const sb = getSupabase();
+    const { data, error } = await sb
+      .from('app_settings')
+      .select('settings, updated_at')
+      .eq('id', SETTINGS_ROW_ID)
+      .maybeSingle();
+
+    if (!error && data) {
+      const merged = sanitizeAppSettings(
+        { ...((data.settings as Record<string, unknown>) || {}), updated_at: data.updated_at },
+        DEFAULT_APP_SETTINGS
+      );
+      cachedSettings = { value: merged, fetchedAt: now };
+      cachedPublicAppUrl = merged.publicAppUrl;
+      return merged;
+    }
+
+    // Fallback when app_settings table hasn't been migrated yet in Supabase
+    const { data: fallbackRow } = await sb
+      .from('character_drafts')
+      .select('appearance, created_at')
+      .eq('id', SETTINGS_SENTINEL_ID)
+      .eq('user_id', SETTINGS_SENTINEL_USER)
+      .maybeSingle();
+
+    if (fallbackRow?.appearance) {
+      try {
+        const parsed = JSON.parse(String(fallbackRow.appearance)) as Record<string, unknown>;
+        const merged = sanitizeAppSettings(parsed, DEFAULT_APP_SETTINGS);
+        cachedSettings = { value: merged, fetchedAt: now };
+        cachedPublicAppUrl = merged.publicAppUrl;
+        return merged;
+      } catch {
+        // ignore invalid JSON
+      }
+    }
+  } catch {
+    // Non-fatal; return defaults
+  }
+
+  const fallback = { ...DEFAULT_APP_SETTINGS };
+  cachedSettings = { value: fallback, fetchedAt: now };
+  cachedPublicAppUrl = fallback.publicAppUrl;
+  return fallback;
+}
+
+export async function saveAppSettings(
+  patch: Partial<AppSettings> | Record<string, unknown>
+): Promise<AppSettings> {
+  const current = await getAppSettings();
+  const next = sanitizeAppSettings(
+    { ...patch, updated_at: new Date().toISOString() },
+    current
+  );
+  cachedSettings = { value: next, fetchedAt: Date.now() };
+  cachedPublicAppUrl = next.publicAppUrl;
+
+  if (getStorageMode() === 'supabase') {
+    const sb = getSupabase();
+    const { error } = await sb.from('app_settings').upsert(
+      {
+        id: SETTINGS_ROW_ID,
+        settings: next,
+        updated_at: next.updated_at,
+      },
+      { onConflict: 'id' }
+    );
+
+    if (error) {
+      // Transparent fallback in character_drafts if app_settings table is absent
+      await sb.from('character_drafts').upsert(
+        {
+          id: SETTINGS_SENTINEL_ID,
+          user_id: SETTINGS_SENTINEL_USER,
+          username: 'settings',
+          guild_id: null,
+          channel_id: null,
+          avatar_url: null,
+          name: 'HarborCord Runtime Settings',
+          personality_traits: [],
+          gender: 'Other',
+          appearance: JSON.stringify(next),
+          created_at: next.updated_at,
+          expires_at: '2099-01-01T00:00:00.000Z',
+        },
+        { onConflict: 'id' }
+      );
+    }
+    return next;
+  }
+
+  const store = readLocalStore();
+  store.settings = next;
+  writeLocalStore(store);
+  return next;
+}
+
+export async function resetAppSettings(): Promise<AppSettings> {
+  invalidateSettingsCache();
+  return saveAppSettings({
+    ...DEFAULT_APP_SETTINGS,
+    updated_at: new Date().toISOString(),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Active Debate Sessions & Cross-Instance /halt Signaling
+// ---------------------------------------------------------------------------
+
+const DEBATE_SENTINEL_USER = '__harborcord_debate__';
+const STALE_DEBATE_MS = 10 * 60 * 1000;
+
+function isSessionStale(session: DebateSessionState): boolean {
+  const updatedMs = Date.parse(session.updated_at || session.started_at);
+  if (!Number.isFinite(updatedMs)) return true;
+  return Date.now() - updatedMs > STALE_DEBATE_MS;
+}
+
+function parseDebateFromDraftRow(row: Record<string, unknown>): DebateSessionState | null {
+  try {
+    const parsed = JSON.parse(String(row.appearance || '{}')) as DebateSessionState;
+    if (!parsed?.id || !parsed?.scope_key) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export async function startDebateSession(input: {
+  id: string;
+  scopeKey: string;
+  channelId: string | null;
+  characterAName: string;
+  characterBName: string;
+  topic: string;
+  totalRounds: number;
+}): Promise<DebateSessionState> {
+  const now = new Date().toISOString();
+  const session: DebateSessionState = {
+    id: input.id,
+    scope_key: input.scopeKey,
+    channel_id: input.channelId,
+    character_a_name: input.characterAName,
+    character_b_name: input.characterBName,
+    topic: input.topic.slice(0, 240),
+    status: 'running',
+    halt_requested: false,
+    halted_by: null,
+    current_round: 1,
+    total_rounds: input.totalRounds,
+    started_at: now,
+    updated_at: now,
+  };
+
+  if (getStorageMode() === 'supabase') {
+    const sb = getSupabase();
+    const { error } = await sb.from('debate_sessions').insert(session);
+    if (error) {
+      await sb.from('character_drafts').insert({
+        id: session.id,
+        user_id: DEBATE_SENTINEL_USER,
+        username: session.status,
+        guild_id: null,
+        channel_id: session.channel_id,
+        avatar_url: null,
+        name: session.scope_key,
+        personality_traits: [session.character_a_name, session.character_b_name],
+        gender: 'Other',
+        appearance: JSON.stringify(session),
+        created_at: now,
+        expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      });
+    }
+    return session;
+  }
+
+  const store = readLocalStore();
+  const existing = (store.debateSessions ?? []).filter(
+    (s) => s.status === 'running' && !isSessionStale(s)
+  );
+  store.debateSessions = [session, ...existing].slice(0, 30);
+  writeLocalStore(store);
+  return session;
+}
+
+async function saveUpdatedDebateSession(session: DebateSessionState): Promise<void> {
+  if (getStorageMode() === 'supabase') {
+    const sb = getSupabase();
+    const { data, error } = await sb
+      .from('debate_sessions')
+      .update({
+        status: session.status,
+        halt_requested: session.halt_requested,
+        halted_by: session.halted_by,
+        current_round: session.current_round,
+        updated_at: session.updated_at,
+      })
+      .eq('id', session.id)
+      .select('id');
+
+    if (error || !data || data.length === 0) {
+      await sb
+        .from('character_drafts')
+        .update({
+          username: session.status,
+          appearance: JSON.stringify(session),
+        })
+        .eq('id', session.id)
+        .eq('user_id', DEBATE_SENTINEL_USER);
+    }
+    return;
+  }
+
+  const store = readLocalStore();
+  store.debateSessions = (store.debateSessions ?? []).map((s) =>
+    s.id === session.id ? session : s
+  );
+  writeLocalStore(store);
+}
+
+export async function getDebateSessionById(id: string): Promise<DebateSessionState | null> {
+  if (!id) return null;
+  if (getStorageMode() === 'supabase') {
+    const sb = getSupabase();
+    const { data, error } = await sb
+      .from('debate_sessions')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+    if (!error && data) return data as DebateSessionState;
+
+    const { data: fallbackRow } = await sb
+      .from('character_drafts')
+      .select('appearance')
+      .eq('id', id)
+      .eq('user_id', DEBATE_SENTINEL_USER)
+      .maybeSingle();
+    return fallbackRow ? parseDebateFromDraftRow(fallbackRow as Record<string, unknown>) : null;
+  }
+
+  const store = readLocalStore();
+  return (store.debateSessions ?? []).find((s) => s.id === id) ?? null;
+}
+
+export async function listActiveDebateSessions(): Promise<DebateSessionState[]> {
+  if (getStorageMode() === 'supabase') {
+    const sb = getSupabase();
+    const { data, error } = await sb
+      .from('debate_sessions')
+      .select('*')
+      .eq('status', 'running')
+      .order('updated_at', { ascending: false })
+      .limit(20);
+    if (!error && data) {
+      return (data as DebateSessionState[]).filter((s) => !isSessionStale(s));
+    }
+
+    const { data: fallbackRows } = await sb
+      .from('character_drafts')
+      .select('appearance')
+      .eq('user_id', DEBATE_SENTINEL_USER)
+      .eq('username', 'running')
+      .order('created_at', { ascending: false })
+      .limit(20);
+
+    return ((fallbackRows ?? []) as Array<Record<string, unknown>>)
+      .map(parseDebateFromDraftRow)
+      .filter((s): s is DebateSessionState => Boolean(s && s.status === 'running' && !isSessionStale(s)));
+  }
+
+  const store = readLocalStore();
+  return (store.debateSessions ?? []).filter(
+    (s) => s.status === 'running' && !isSessionStale(s)
+  );
+}
+
+export async function getActiveDebateSession(params: {
+  channelId?: string | null;
+  scopeKey?: string | null;
+}): Promise<DebateSessionState | null> {
+  const active = await listActiveDebateSessions();
+  return (
+    active.find(
+      (s) =>
+        (params.scopeKey && s.scope_key === params.scopeKey) ||
+        (params.channelId && s.channel_id === params.channelId)
+    ) ?? null
+  );
+}
+
+export async function updateDebateSessionRound(
+  id: string,
+  currentRound: number
+): Promise<void> {
+  const existing = await getDebateSessionById(id);
+  if (!existing || existing.status !== 'running') return;
+  await saveUpdatedDebateSession({
+    ...existing,
+    current_round: currentRound,
+    updated_at: new Date().toISOString(),
+  });
+}
+
+export async function isDebateHalted(
+  debateId?: string | null,
+  scopeKey?: string | null
+): Promise<{ halted: boolean; haltedBy: string | null }> {
+  if (debateId) {
+    const session = await getDebateSessionById(debateId);
+    if (session && (session.halt_requested || session.status === 'halted')) {
+      return { halted: true, haltedBy: session.halted_by };
+    }
+    return { halted: false, haltedBy: null };
+  }
+  if (scopeKey) {
+    const active = await listActiveDebateSessions();
+    const match = active.find((s) => s.scope_key === scopeKey);
+    if (match && match.halt_requested) {
+      return { halted: true, haltedBy: match.halted_by };
+    }
+  }
+  return { halted: false, haltedBy: null };
+}
+
+export async function requestDebateHalt(params: {
+  debateId?: string | null;
+  channelId?: string | null;
+  scopeKey?: string | null;
+  haltedBy: string;
+}): Promise<DebateSessionState[]> {
+  const now = new Date().toISOString();
+  const active = await listActiveDebateSessions();
+  const targets = active.filter((s) => {
+    if (params.debateId) return s.id === params.debateId;
+    if (params.scopeKey && s.scope_key === params.scopeKey) return true;
+    if (params.channelId && s.channel_id === params.channelId) return true;
+    return !params.scopeKey && !params.channelId;
+  });
+
+  const halted: DebateSessionState[] = [];
+  for (const session of targets) {
+    const updated: DebateSessionState = {
+      ...session,
+      status: 'halted',
+      halt_requested: true,
+      halted_by: params.haltedBy,
+      updated_at: now,
+    };
+    await saveUpdatedDebateSession(updated);
+    halted.push(updated);
+  }
+  return halted;
+}
+
+export async function finishDebateSession(
+  id: string,
+  status: 'completed' | 'halted',
+  haltedBy?: string | null
+): Promise<void> {
+  const existing = await getDebateSessionById(id);
+  if (!existing) return;
+  await saveUpdatedDebateSession({
+    ...existing,
+    status: existing.halt_requested ? 'halted' : status,
+    halted_by: existing.halted_by ?? haltedBy ?? null,
+    updated_at: new Date().toISOString(),
+  });
 }
