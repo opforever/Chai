@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import http from 'node:http';
+import { getGatewayStatus } from '../src/server/gatewayState.js';
 import { startDiscordGateway } from '../src/server/gatewayWorker.js';
 
 async function main() {
@@ -9,6 +11,25 @@ async function main() {
   if (!botToken) {
     console.error('Missing DISCORD_BOT_TOKEN.');
     process.exit(1);
+  }
+
+  // Bind a lightweight health server when PaaS hosts (Render/Koyeb/Fly) inject PORT
+  const port = Number(process.env.PORT || 0);
+  if (port > 0) {
+    const healthServer = http.createServer((_req, res) => {
+      const status = getGatewayStatus();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          mode: forwardUrl ? 'vercel-relay' : 'standalone',
+          gateway: status,
+        })
+      );
+    });
+    healthServer.listen(port, '0.0.0.0', () => {
+      console.log(`[HarborCord Gateway] Health server listening on :${port}`);
+    });
   }
 
   const client = await startDiscordGateway({
