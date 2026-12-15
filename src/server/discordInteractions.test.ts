@@ -1572,4 +1572,96 @@ test('/character edit lets creators edit only their own characters across Page 1
   }
 });
 
+test('Discord gateway replies cleanly under the character persona webhook with no fake reply workaround', async () => {
+  const {
+    clearActivityLogs,
+    createCharacter,
+    deleteCharacter,
+    resetAppSettings,
+  } = await import('./db');
+  const { handleDiscordMessageEvent } = await import('./discordMessageHandler');
+
+  await clearActivityLogs();
+  await resetAppSettings();
+
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origThKey = process.env.TOKENHARBOR_API_KEY;
+  const origFetch = globalThis.fetch;
+
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+  process.env.TOKENHARBOR_API_KEY = 'test-th-key';
+
+  const char = await createCharacter({
+    name: 'ReplyCleanBot',
+    personality_traits: ['direct'],
+    gender: 'Female',
+    appearance: 'Silver jacket',
+    backstory: 'Answers cleanly in Discord.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: 'g-reply-clean',
+  });
+
+  const webhookPayloads: Array<Record<string, unknown>> = [];
+  const channelReplyPayloads: Array<Record<string, unknown>> = [];
+
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    url: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const u = String(url);
+    const bodyText = typeof init?.body === 'string' ? init.body : '';
+    if (u.includes('/chat/completions')) {
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'Clean answer without fake reply text.' } }],
+          usage: { total_tokens: 20 },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith('/channels/ch-reply-clean/webhooks')) {
+      return new Response(
+        JSON.stringify([{ id: 'wh-rc1', token: 'tok-rc1', name: 'HarborCord Personas' }]),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/webhooks/wh-rc1/tok-rc1')) {
+      webhookPayloads.push(JSON.parse(bodyText));
+      return new Response(JSON.stringify({ id: `wh-rc-msg-${webhookPayloads.length}` }), { status: 200 });
+    }
+    if (u.includes('/channels/ch-reply-clean/messages')) {
+      channelReplyPayloads.push(JSON.parse(bodyText));
+      return new Response(JSON.stringify({ id: `bot-rc-msg-${channelReplyPayloads.length}` }), {
+        status: 200,
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  try {
+    await handleDiscordMessageEvent({
+      id: 'user-msg-101',
+      channel_id: 'ch-reply-clean',
+      guild_id: 'g-reply-clean',
+      content: '@ReplyCleanBot hello there',
+      author: { id: 'u-101', username: 'husSON', bot: false },
+    });
+
+    assert.equal(webhookPayloads.length, 1);
+    assert.equal(webhookPayloads[0].username, 'ReplyCleanBot');
+    assert.equal(webhookPayloads[0].content, 'Clean answer without fake reply text.');
+    assert.equal(channelReplyPayloads.length, 0);
+  } finally {
+    await resetAppSettings();
+    await deleteCharacter(char.id);
+    await clearActivityLogs();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    if (origThKey === undefined) delete process.env.TOKENHARBOR_API_KEY;
+    else process.env.TOKENHARBOR_API_KEY = origThKey;
+  }
+});
+
 

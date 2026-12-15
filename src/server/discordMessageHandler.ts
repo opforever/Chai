@@ -177,6 +177,7 @@ export async function handleDiscordMessageEvent(
       scheduleBackground: options?.scheduleBackground,
       onReplyReady: async ({ reply }) => {
         if (!botToken) return;
+
         const sent = await sendCharacterWebhookMessage({
           channelId: event.channel_id,
           guildId: event.guild_id ?? null,
@@ -193,6 +194,7 @@ export async function handleDiscordMessageEvent(
             channelId: event.channel_id,
             content: `**${match.character.name}:** ${reply}`,
             replyToMessageId: event.id,
+            characterId: match.character.id,
             botToken,
           });
           delivery.method = fallback ? 'fallback_reply' : 'failed';

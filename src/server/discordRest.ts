@@ -657,22 +657,33 @@ export async function sendChannelReplyMessage(params: {
   channelId: string;
   content: string;
   replyToMessageId?: string;
+  characterId?: string;
   botToken: string;
 }): Promise<{ id: string } | null> {
   try {
-    return await discordFetch<{ id: string }>(
+    const sent = await discordFetch<{ id: string }>(
       `/channels/${params.channelId}/messages`,
       params.botToken,
       {
         method: 'POST',
         body: JSON.stringify({
           content: params.content.slice(0, 2000),
+          allowed_mentions: { parse: ['users', 'roles'], replied_user: true },
           ...(params.replyToMessageId
-            ? { message_reference: { message_id: params.replyToMessageId } }
+            ? {
+                message_reference: {
+                  message_id: params.replyToMessageId,
+                  fail_if_not_exists: false,
+                },
+              }
             : {}),
         }),
       }
     );
+    if (sent?.id && params.characterId) {
+      await recordWebhookMessage(sent.id, params.channelId, params.characterId);
+    }
+    return sent;
   } catch {
     return null;
   }

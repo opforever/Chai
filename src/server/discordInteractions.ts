@@ -544,7 +544,7 @@ async function runCharacterReplyInteraction(params: {
   const deliverReply = async (replyText: string) => {
     const botToken = process.env.DISCORD_BOT_TOKEN;
     const formattedContent = quoteUserMessage
-      ? `> *${username}: ${userMessage.slice(0, 120)}*\n${replyText}`
+      ? `> *${username}: ${userMessage.replace(/\s+/g, ' ').slice(0, 120)}*\n${replyText}`
       : replyText;
 
     if (botToken && channelId !== 'dm') {
