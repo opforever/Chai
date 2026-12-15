@@ -8,11 +8,6 @@ async function main() {
   const forwardUrl = process.env.VERCEL_MESSAGE_EVENT_URL;
   const relaySecret = process.env.GATEWAY_RELAY_SECRET;
 
-  if (!botToken) {
-    console.error('Missing DISCORD_BOT_TOKEN.');
-    process.exit(1);
-  }
-
   // Bind a lightweight health server when PaaS hosts (Render/Koyeb/Fly) inject PORT
   const port = Number(process.env.PORT || 0);
   if (port > 0) {
@@ -21,7 +16,7 @@ async function main() {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
-          ok: true,
+          ok: status.connected,
           mode: forwardUrl ? 'vercel-relay' : 'standalone',
           gateway: status,
         })
@@ -32,6 +27,12 @@ async function main() {
     });
   }
 
+  if (!botToken) {
+    console.error('Missing DISCORD_BOT_TOKEN.');
+    if (port === 0) process.exit(1);
+    return;
+  }
+
   const client = await startDiscordGateway({
     botToken,
     forwardToVercelUrl: forwardUrl,
@@ -39,8 +40,13 @@ async function main() {
   });
 
   if (!client) {
-    console.error('Failed to connect to Discord Gateway.');
-    process.exit(1);
+    const status = getGatewayStatus();
+    console.error(
+      `[HarborCord Gateway] Connection failed (${status.lastStage}): ${status.lastError}`
+    );
+    // Keep health server alive on PaaS so diagnostics stay visible without tight restart loops
+    if (port === 0) process.exit(1);
+    return;
   }
 
   console.log(
@@ -52,5 +58,5 @@ async function main() {
 
 main().catch((err) => {
   console.error('Gateway worker crashed:', err);
-  process.exit(1);
+  if (!process.env.PORT) process.exit(1);
 });
