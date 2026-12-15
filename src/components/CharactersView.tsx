@@ -35,6 +35,19 @@ export function CharactersView({
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [seeding, setSeeding] = useState(false);
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [expandedBackstories, setExpandedBackstories] = useState<Set<string>>(new Set());
+
+  const toggleBackstory = (id: string) => {
+    setExpandedBackstories((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  };
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -196,13 +209,37 @@ export function CharactersView({
                     {char.discord_role_id ? ' · @Role ready' : ''}
                   </p>
 
-                  <p className="text-xs text-slate-400 leading-relaxed line-clamp-1">
-                    {char.personality_traits.join(' · ')}
-                  </p>
+                  <div className="flex flex-wrap gap-1">
+                    {char.personality_traits.map((trait, idx) => (
+                      <span
+                        key={idx}
+                        className="px-2 py-0.5 rounded bg-slate-800 text-[11px] text-slate-300"
+                      >
+                        {trait}
+                      </span>
+                    ))}
+                  </div>
 
-                  <p className="text-sm text-slate-300 leading-relaxed line-clamp-3">
-                    {char.backstory}
-                  </p>
+                  <div>
+                    <p
+                      className={`text-sm text-slate-300 leading-relaxed whitespace-pre-wrap ${
+                        expandedBackstories.has(char.id) ? '' : 'line-clamp-4'
+                      }`}
+                    >
+                      {char.backstory}
+                    </p>
+                    {char.backstory.length > 180 && (
+                      <button
+                        type="button"
+                        onClick={() => toggleBackstory(char.id)}
+                        className="mt-1 text-xs font-medium text-indigo-400 hover:text-indigo-300 transition-colors"
+                      >
+                        {expandedBackstories.has(char.id)
+                          ? 'Show less'
+                          : `Show full backstory (${char.backstory.length.toLocaleString()} chars)`}
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">

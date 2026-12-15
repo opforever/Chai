@@ -1392,8 +1392,8 @@ export async function handleDiscordInteraction(
           content:
             `**${char.name}** · ${char.gender} · ${ANSWER_LENGTH_LABELS[char.answer_length]}${char.nsfw_enabled ? ' · Mature/NSFW' : ' · SFW'}\n` +
             `• **Traits:** ${char.personality_traits.join(', ') || 'None'}\n` +
-            `• **Appearance:** ${char.appearance.slice(0, 220)}\n` +
-            `• **Backstory:** ${char.backstory.slice(0, 320)}\n` +
+            `• **Appearance:** ${char.appearance.length > 500 ? `${char.appearance.slice(0, 500)}…` : char.appearance}\n` +
+            `• **Backstory:** ${char.backstory.length > 1000 ? `${char.backstory.slice(0, 1000)}…` : char.backstory}\n` +
             (b
               ? `• **Channel Memory:** ${b.activeWorkingMessages}/${b.maxWorkingMessages} msgs · ${b.totalStoredFacts}/${b.maxStoredFacts} facts · ${b.totalTokens}/${b.maxTotalTokens} tok`
               : ''),
