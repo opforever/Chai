@@ -1,14 +1,17 @@
 import { useMemo, useState } from 'react';
-import { Eye, MessageSquare, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
+import { AtSign, Eye, MessageSquare, Pencil, Plus, Search, Sparkles, Trash2 } from 'lucide-react';
 import { ANSWER_LENGTH_LABELS } from '../core/characterPrompt';
 import type { Character } from '../core/types';
 import { CharacterAvatar } from './CharacterAvatar';
+import type { DiscordGuildOption } from './CharacterWizardModal';
 
 interface CharactersViewProps {
   characters: Character[];
   loading: boolean;
+  discordGuilds?: DiscordGuildOption[];
   onCreateNew: () => void;
   onSeedStarter?: () => Promise<void>;
+  onSyncRole?: (char: Character) => Promise<void>;
   onInspect: (char: Character) => void;
   onEdit: (char: Character) => void;
   onDelete: (char: Character) => void;
@@ -18,8 +21,10 @@ interface CharactersViewProps {
 export function CharactersView({
   characters,
   loading,
+  discordGuilds = [],
   onCreateNew,
   onSeedStarter,
+  onSyncRole,
   onInspect,
   onEdit,
   onDelete,
@@ -29,6 +34,7 @@ export function CharactersView({
   const [filter, setFilter] = useState<'all' | 'sfw' | 'nsfw'>('all');
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [seeding, setSeeding] = useState(false);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -184,7 +190,10 @@ export function CharactersView({
                     <span className="tabular-nums">
                       {new Date(char.created_at).toLocaleDateString()}
                     </span>
-                    {char.guild_id ? ` · Guild ${char.guild_id}` : ' · Global'}
+                    {char.guild_id
+                      ? ` · ${discordGuilds.find((g) => g.id === char.guild_id)?.name ?? `Guild ${char.guild_id}`}`
+                      : ' · Global'}
+                    {char.discord_role_id ? ' · @Role ready' : ''}
                   </p>
 
                   <p className="text-xs text-slate-400 leading-relaxed line-clamp-1">
@@ -196,15 +205,36 @@ export function CharactersView({
                   </p>
                 </div>
 
-                <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onChatWith(char)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600/15 hover:bg-indigo-600/25 text-xs font-medium text-indigo-300 transition-colors whitespace-nowrap"
-                  >
-                    <MessageSquare className="w-3.5 h-3.5" />
-                    Chat &amp; Memory
-                  </button>
+                <div className="pt-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() => onChatWith(char)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-indigo-600/15 hover:bg-indigo-600/25 text-xs font-medium text-indigo-300 transition-colors whitespace-nowrap"
+                    >
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      Chat &amp; Memory
+                    </button>
+                    {!char.discord_role_id && onSyncRole && discordGuilds.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={syncingId === char.id}
+                        onClick={async () => {
+                          setSyncingId(char.id);
+                          try {
+                            await onSyncRole(char);
+                          } finally {
+                            setSyncingId(null);
+                          }
+                        }}
+                        title="Create mentionable Discord @Role for this character"
+                        className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap"
+                      >
+                        <AtSign className="w-3 h-3 text-indigo-400" />
+                        {syncingId === char.id ? 'Syncing...' : '+ @Role'}
+                      </button>
+                    )}
+                  </div>
 
                   {isConfirming ? (
                     <div className="flex items-center gap-1.5">

@@ -235,3 +235,233 @@ test('Discord 2-page character creation flow persists draft, opens page 2, and s
   // Clean up test character
   await deleteCharacter(found.id);
 });
+
+test('resolveDiscordAvatarUrl includes cache-busting version query parameter when avatarVersion changes', async () => {
+  const { resolveDiscordAvatarUrl } = await import('./discordRest');
+  const origAppUrl = process.env.APP_URL;
+  process.env.APP_URL = 'https://chai-eight-psi.vercel.app';
+  try {
+    const v1 = resolveDiscordAvatarUrl(
+      'char-1',
+      'data:image/png;base64,iVBORw0KGgo=',
+      '2026-12-15T01:00:00.000Z'
+    );
+    const v2 = resolveDiscordAvatarUrl(
+      'char-1',
+      'data:image/png;base64,iVBORw0KGgo=',
+      '2026-12-15T02:00:00.000Z'
+    );
+    assert.equal(
+      v1,
+      'https://chai-eight-psi.vercel.app/api/characters/char-1/avatar?v=2026-12-15T01%3A00%3A00.000Z'
+    );
+    assert.notEqual(v1, v2);
+  } finally {
+    if (origAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = origAppUrl;
+  }
+});
+
+test('Web API creates, updates, syncs, and deletes Discord @Role and serves updated avatar without stale cache', async () => {
+  const http = await import('node:http');
+  const { createApiApp } = await import('./app');
+  const { issueSessionToken } = await import('./auth');
+
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origAppUrl = process.env.APP_URL;
+  const origFetch = globalThis.fetch;
+
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+  process.env.APP_URL = 'https://chai-eight-psi.vercel.app';
+
+  const discordCalls: Array<{ method: string; url: string; body?: string }> = [];
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    url: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const u = String(url);
+    const method = init?.method || 'GET';
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    discordCalls.push({ method, url: u, body });
+
+    if (u.endsWith('/users/@me/guilds')) {
+      return new Response(
+        JSON.stringify([{ id: 'guild-web-1', name: 'Chai Server', icon: null }]),
+        { status: 200 }
+      );
+    }
+    if (u.endsWith('/guilds/guild-web-1/roles') && method === 'POST') {
+      return new Response(JSON.stringify({ id: 'role-web-123' }), { status: 200 });
+    }
+    if (u.endsWith('/guilds/guild-web-1/roles/role-web-123') && (method === 'PATCH' || method === 'DELETE')) {
+      return new Response(null, { status: 204 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const { token } = issueSessionToken();
+
+  try {
+    // 1. Fetch Discord guilds
+    const guildsRes = await origFetch(`${baseUrl}/api/discord/guilds`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const guildsJson = (await guildsRes.json()) as {
+      guilds: Array<{ id: string }>;
+      defaultGuildId: string;
+    };
+    assert.equal(guildsJson.defaultGuildId, 'guild-web-1');
+
+    // 2. Create character from web -> auto-creates Discord role
+    const png1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const createRes = await origFetch(`${baseUrl}/api/characters`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'WebHero',
+        avatar_url: png1,
+        personality_traits: ['brave', 'kind'],
+        gender: 'Female',
+        appearance: 'Silver cloak',
+        backstory: 'Born in the web studio.',
+        answer_length: 'short',
+        guild_id: 'guild-web-1',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const createdJson = (await createRes.json()) as {
+      character: { id: string; discord_role_id: string | null; guild_id: string | null };
+    };
+    assert.equal(createdJson.character.discord_role_id, 'role-web-123');
+    assert.equal(createdJson.character.guild_id, 'guild-web-1');
+
+    // 3. Edit name & pic -> renames Discord role + updates avatar bytes & cache header
+    const png2 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    const patchRes = await origFetch(`${baseUrl}/api/characters/${createdJson.character.id}`, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'WebHeroV2',
+        avatar_url: png2,
+      }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.ok(
+      discordCalls.some(
+        (c) =>
+          c.method === 'PATCH' &&
+          c.url.endsWith('/guilds/guild-web-1/roles/role-web-123') &&
+          c.body?.includes('WebHeroV2')
+      )
+    );
+
+    const avatarVersionedRes = await origFetch(
+      `${baseUrl}/api/characters/${createdJson.character.id}/avatar?v=test2`
+    );
+    assert.equal(avatarVersionedRes.status, 200);
+    assert.match(avatarVersionedRes.headers.get('cache-control') || '', /immutable/);
+    const unversionedRes = await origFetch(
+      `${baseUrl}/api/characters/${createdJson.character.id}/avatar`
+    );
+    assert.match(unversionedRes.headers.get('cache-control') || '', /no-cache/);
+
+    // 4. Delete character -> deletes Discord role too
+    const delRes = await origFetch(`${baseUrl}/api/characters/${createdJson.character.id}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(delRes.status, 200);
+    assert.ok(
+      discordCalls.some(
+        (c) => c.method === 'DELETE' && c.url.endsWith('/guilds/guild-web-1/roles/role-web-123')
+      )
+    );
+  } finally {
+    server.close();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    if (origAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = origAppUrl;
+  }
+});
+
+test('/character summon auto-creates mentionable Discord role for legacy web characters without one', async () => {
+  const { createCharacter, getCharacter } = await import('./db');
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origFetch = globalThis.fetch;
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+
+  const webChar = await createCharacter({
+    name: 'LegacyWebChar',
+    personality_traits: ['curious'],
+    gender: 'Other',
+    appearance: 'Lantern cloak',
+    backstory: 'Created before role sync.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: null,
+    discord_role_id: null,
+  });
+
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    url: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const u = String(url);
+    const method = init?.method || 'GET';
+    if (u.endsWith('/guilds/guild-summon-1/roles') && method === 'POST') {
+      return new Response(JSON.stringify({ id: 'role-summon-999' }), { status: 200 });
+    }
+    if (u.endsWith('/channels/chan-summon-1/webhooks') && method === 'GET') {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (u.endsWith('/channels/chan-summon-1/webhooks') && method === 'POST') {
+      return new Response(JSON.stringify({ id: 'wh-1', token: 'wh-tok-1' }), { status: 200 });
+    }
+    if (u.includes('/webhooks/wh-1/wh-tok-1')) {
+      return new Response(JSON.stringify({ id: 'wh-msg-1' }), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  try {
+    const summonRes = await handleDiscordInteraction({
+      id: 'int-summon-1',
+      type: DISCORD_INTERACTION_TYPE.APPLICATION_COMMAND,
+      token: 'tok-summon',
+      guild_id: 'guild-summon-1',
+      channel_id: 'chan-summon-1',
+      member: { user: { id: 'u1', username: 'husSON' } },
+      data: {
+        name: 'character',
+        options: [
+          {
+            name: 'summon',
+            type: 1,
+            options: [{ name: 'name', type: 3, value: 'LegacyWebChar' }],
+          },
+        ],
+      },
+    });
+    assert.match((summonRes.data as { content: string }).content, /<@&role-summon-999>/);
+    const refreshed = await getCharacter(webChar.id);
+    assert.equal(refreshed?.discord_role_id, 'role-summon-999');
+  } finally {
+    await deleteCharacter(webChar.id);
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+  }
+});

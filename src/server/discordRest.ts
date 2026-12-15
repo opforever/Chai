@@ -148,14 +148,19 @@ export function getPublicAppBaseUrl(): string | null {
 
 export function resolveDiscordAvatarUrl(
   characterId: string,
-  avatarUrl: string | null | undefined
+  avatarUrl: string | null | undefined,
+  avatarVersion?: string | null
 ): string | null {
   if (!avatarUrl) return null;
   const trimmed = avatarUrl.trim();
   if (!trimmed) return null;
   if (trimmed.startsWith('data:image/') || trimmed.startsWith('/src/assets/images/')) {
     const base = getPublicAppBaseUrl();
-    return base ? `${base}/api/characters/${characterId}/avatar` : null;
+    if (!base) return null;
+    const version = avatarVersion ? encodeURIComponent(avatarVersion) : '';
+    return version
+      ? `${base}/api/characters/${characterId}/avatar?v=${version}`
+      : `${base}/api/characters/${characterId}/avatar`;
   }
   if (/^https?:\/\//i.test(trimmed)) {
     return trimmed;
@@ -287,6 +292,27 @@ export async function registerSlashCommands(params: {
   };
 }
 
+export interface DiscordGuildSummary {
+  id: string;
+  name: string;
+  icon: string | null;
+}
+
+export async function listBotGuilds(botToken: string): Promise<DiscordGuildSummary[]> {
+  try {
+    const guilds = await discordFetch<
+      Array<{ id: string; name: string; icon?: string | null }>
+    >('/users/@me/guilds', botToken, { method: 'GET' });
+    return (guilds ?? []).map((g) => ({
+      id: g.id,
+      name: g.name,
+      icon: g.icon ?? null,
+    }));
+  } catch {
+    return [];
+  }
+}
+
 export async function createMentionableCharacterRole(params: {
   guildId: string;
   name: string;
@@ -310,6 +336,69 @@ export async function createMentionableCharacterRole(params: {
     // Gracefully skip if bot lacks MANAGE_ROLES permission
     return null;
   }
+}
+
+export async function updateDiscordRoleName(params: {
+  guildId: string;
+  roleId: string;
+  name: string;
+  botToken: string;
+}): Promise<boolean> {
+  try {
+    await discordFetch(
+      `/guilds/${params.guildId}/roles/${params.roleId}`,
+      params.botToken,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: params.name.slice(0, 90),
+          mentionable: true,
+        }),
+      }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function deleteDiscordRole(params: {
+  guildId: string;
+  roleId: string;
+  botToken: string;
+}): Promise<boolean> {
+  try {
+    await discordFetch(
+      `/guilds/${params.guildId}/roles/${params.roleId}`,
+      params.botToken,
+      { method: 'DELETE' }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function ensureMentionableCharacterRole(params: {
+  guildId: string;
+  name: string;
+  existingRoleId?: string | null;
+  botToken: string;
+}): Promise<string | null> {
+  if (params.existingRoleId) {
+    const ok = await updateDiscordRoleName({
+      guildId: params.guildId,
+      roleId: params.existingRoleId,
+      name: params.name,
+      botToken: params.botToken,
+    });
+    if (ok) return params.existingRoleId;
+  }
+  return createMentionableCharacterRole({
+    guildId: params.guildId,
+    name: params.name,
+    botToken: params.botToken,
+  });
 }
 
 export async function ensureChannelWebhook(params: {
@@ -383,6 +472,7 @@ export async function sendCharacterWebhookMessage(params: {
   characterId: string;
   username: string;
   avatarUrl: string | null;
+  avatarVersion?: string | null;
   content: string;
   components?: unknown[];
   botToken: string;
@@ -392,7 +482,11 @@ export async function sendCharacterWebhookMessage(params: {
     content: params.content.slice(0, 2000),
     allowed_mentions: { parse: ['users', 'roles'] },
   };
-  const resolvedAvatar = resolveDiscordAvatarUrl(params.characterId, params.avatarUrl);
+  const resolvedAvatar = resolveDiscordAvatarUrl(
+    params.characterId,
+    params.avatarUrl,
+    params.avatarVersion
+  );
   if (resolvedAvatar) {
     payload.avatar_url = resolvedAvatar;
   }

@@ -135,6 +135,7 @@ export async function handleDiscordMessageEvent(
         characterId: match.character.id,
         username: match.character.name,
         avatarUrl: match.character.avatar_url,
+        avatarVersion: match.character.updated_at,
         content: reply,
         components: buildCharacterMessageComponents(match.character.id),
         botToken,

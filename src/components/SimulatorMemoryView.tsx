@@ -751,13 +751,13 @@ export function SimulatorMemoryView({
               Tier 2 · Rolling Episodic Summary
             </h3>
             <span className="text-[11px] font-mono tabular-nums text-slate-500">
-              {snapshot?.state.summary_tokens ?? 0} / {budget?.maxSummaryTokens ?? 420} tok
+              {snapshot?.state.summary_tokens ?? 0} / {budget?.maxSummaryTokens ?? 1800} tok
             </span>
           </div>
           <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-slate-300 leading-relaxed min-h-[60px]">
             {snapshot?.state.rolling_summary
               ? snapshot.state.rolling_summary
-              : 'No archived turns yet. When Tier 1 exceeds 12 messages or 1,600 tokens, older turns compress here automatically.'}
+              : `No archived turns yet. When Tier 1 exceeds ${budget?.maxWorkingMessages ?? 36} messages or ${(budget?.maxWorkingTokens ?? 9000).toLocaleString()} tokens, older turns compress here automatically.`}
           </div>
         </div>
 
@@ -792,7 +792,7 @@ export function SimulatorMemoryView({
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-semibold text-slate-300">
               Tier 3 · Long-Term Fact Store ({snapshot?.facts.length ?? 0}/
-              {budget?.maxStoredFacts ?? 40})
+              {budget?.maxStoredFacts ?? 120})
             </h3>
           </div>
 

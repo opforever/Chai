@@ -38,7 +38,12 @@ import {
   handleDiscordMessageEvent,
   type DiscordGatewayMessageEvent,
 } from './discordMessageHandler.js';
-import { registerSlashCommands } from './discordRest.js';
+import {
+  deleteDiscordRole,
+  ensureMentionableCharacterRole,
+  listBotGuilds,
+  registerSlashCommands,
+} from './discordRest.js';
 import { getGatewayStatus } from './gatewayState.js';
 import {
   chatWithCharacter,
@@ -82,9 +87,17 @@ function safeAvatarUrl(raw: unknown): string | null {
   if (!trimmed) return null;
   if (/^https?:\/\//i.test(trimmed)) return trimmed.slice(0, 1024);
   if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) {
-    return trimmed.slice(0, 400_000);
+    return trimmed.length <= 1_200_000 ? trimmed : null;
   }
   return null;
+}
+
+async function resolveDefaultDiscordGuildId(botToken: string | undefined): Promise<string | null> {
+  if (!botToken) return null;
+  const envGuild = (process.env.DISCORD_GUILD_ID || '').trim();
+  if (envGuild) return envGuild;
+  const guilds = await listBotGuilds(botToken);
+  return guilds.length === 1 ? guilds[0].id : null;
 }
 
 function safeTimingEqual(a: string, b: string): boolean {
@@ -183,6 +196,11 @@ export function createApiApp() {
         return;
       }
 
+      const hasVersionQuery = typeof req.query.v === 'string' && req.query.v.trim().length > 0;
+      const cacheHeader = hasVersionQuery
+        ? 'public, max-age=86400, immutable'
+        : 'no-cache, must-revalidate';
+
       if (char.avatar_url) {
         const dataMatch = char.avatar_url.match(
           /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,(.+)$/i
@@ -191,7 +209,7 @@ export function createApiApp() {
           const mime = dataMatch[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : dataMatch[1].toLowerCase();
           const buf = Buffer.from(dataMatch[2], 'base64');
           res.setHeader('Content-Type', mime);
-          res.setHeader('Cache-Control', 'public, max-age=3600');
+          res.setHeader('Cache-Control', cacheHeader);
           res.send(buf);
           return;
         }
@@ -202,7 +220,7 @@ export function createApiApp() {
         const fs = await import('node:fs');
         if (fs.existsSync(seedPath)) {
           res.setHeader('Content-Type', 'image/jpeg');
-          res.setHeader('Cache-Control', 'public, max-age=86400');
+          res.setHeader('Cache-Control', cacheHeader);
           res.send(fs.readFileSync(seedPath));
           return;
         }
@@ -217,6 +235,21 @@ export function createApiApp() {
     } catch {
       res.status(500).end();
     }
+  });
+
+  // List Discord servers the bot is currently in (for web character @role linking)
+  app.get('/api/discord/guilds', requireWebAdminAuth, async (_req: Request, res: Response) => {
+    const botToken = process.env.DISCORD_BOT_TOKEN;
+    if (!botToken) {
+      res.json({ configured: false, guilds: [], defaultGuildId: null });
+      return;
+    }
+    const guilds = await listBotGuilds(botToken);
+    const envGuild = (process.env.DISCORD_GUILD_ID || '').trim();
+    const defaultGuildId =
+      (envGuild && guilds.some((g) => g.id === envGuild) ? envGuild : null) ??
+      (guilds.length === 1 ? guilds[0].id : envGuild || null);
+    res.json({ configured: true, guilds, defaultGuildId });
   });
 
   // Characters CRUD (protected)
@@ -280,6 +313,28 @@ export function createApiApp() {
         ? (body.answer_length as AnswerLength)
         : 'medium';
 
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      let targetGuildId: string | null = null;
+      if (typeof body.guild_id === 'string') {
+        targetGuildId = body.guild_id.trim() || null;
+      } else if (body.guild_id === undefined) {
+        targetGuildId = await resolveDefaultDiscordGuildId(botToken);
+      }
+
+      let discordRoleId: string | null = null;
+      let discordRoleWarning: string | null = null;
+      if (targetGuildId && botToken) {
+        discordRoleId = await ensureMentionableCharacterRole({
+          guildId: targetGuildId,
+          name: name.slice(0, 60),
+          botToken,
+        });
+        if (!discordRoleId) {
+          discordRoleWarning =
+            'Character saved, but the Discord @Role could not be created. Ensure the bot has Manage Roles permission in that server.';
+        }
+      }
+
       const created = await createCharacter({
         creator_user_id:
           typeof body.creator_user_id === 'string'
@@ -289,6 +344,7 @@ export function createApiApp() {
           typeof body.creator_username === 'string' && body.creator_username.trim()
             ? body.creator_username.trim().slice(0, 40)
             : 'Creator',
+        guild_id: targetGuildId,
         name: name.slice(0, 60),
         avatar_url: safeAvatarUrl(body.avatar_url),
         personality_traits,
@@ -309,13 +365,14 @@ export function createApiApp() {
           typeof body.custom_instructions === 'string'
             ? body.custom_instructions.slice(0, 600)
             : '',
+        discord_role_id: discordRoleId,
       });
 
       const greeting = formatSpawnGreeting(
         created,
         `@${created.creator_username}`
       );
-      res.status(201).json({ character: created, greeting });
+      res.status(201).json({ character: created, greeting, discordRoleWarning });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -324,6 +381,12 @@ export function createApiApp() {
   app.patch('/api/characters/:id', requireWebAdminAuth, async (req: Request, res: Response) => {
     try {
       const id = String(req.params.id);
+      const existing = await getCharacter(id);
+      if (!existing) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+
       const body = req.body as Record<string, unknown>;
       const patch: Record<string, unknown> = {};
 
@@ -332,6 +395,12 @@ export function createApiApp() {
       }
       if (body.avatar_url !== undefined) {
         patch.avatar_url = safeAvatarUrl(body.avatar_url);
+      }
+      if (body.guild_id !== undefined) {
+        patch.guild_id =
+          typeof body.guild_id === 'string' && body.guild_id.trim()
+            ? body.guild_id.trim()
+            : null;
       }
       if (body.personality_traits !== undefined) {
         const traitsRaw = Array.isArray(body.personality_traits)
@@ -366,12 +435,116 @@ export function createApiApp() {
         patch.custom_instructions = body.custom_instructions.slice(0, 600);
       }
 
+      const nextGuildId =
+        patch.guild_id !== undefined ? (patch.guild_id as string | null) : existing.guild_id;
+      const nextName =
+        typeof patch.name === 'string' ? patch.name : existing.name;
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      let discordRoleWarning: string | null = null;
+
+      if (botToken) {
+        if (nextGuildId) {
+          const sameGuild = existing.guild_id === nextGuildId;
+          if (!sameGuild && existing.guild_id && existing.discord_role_id) {
+            await deleteDiscordRole({
+              guildId: existing.guild_id,
+              roleId: existing.discord_role_id,
+              botToken,
+            });
+          }
+          if (!sameGuild || !existing.discord_role_id || nextName !== existing.name) {
+            const roleId = await ensureMentionableCharacterRole({
+              guildId: nextGuildId,
+              name: nextName,
+              existingRoleId: sameGuild ? existing.discord_role_id : null,
+              botToken,
+            });
+            patch.discord_role_id = roleId;
+            if (!roleId) {
+              discordRoleWarning =
+                'Character updated, but the Discord @Role could not be synced (check Manage Roles permission).';
+            }
+          }
+        } else if (patch.guild_id === null && existing.guild_id && existing.discord_role_id) {
+          await deleteDiscordRole({
+            guildId: existing.guild_id,
+            roleId: existing.discord_role_id,
+            botToken,
+          });
+          patch.discord_role_id = null;
+        }
+      }
+
       const updated = await updateCharacter(id, patch);
       if (!updated) {
         res.status(404).json({ error: 'Character not found.' });
         return;
       }
-      res.json({ character: updated });
+      res.json({ character: updated, discordRoleWarning });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/characters/:id/sync-role', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id);
+      const char = await getCharacter(id);
+      if (!char) {
+        res.status(404).json({ error: 'Character not found.' });
+        return;
+      }
+
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      if (!botToken) {
+        res.status(400).json({ error: 'DISCORD_BOT_TOKEN is not configured on the server.' });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const requestedGuildId =
+        typeof body.guild_id === 'string' && body.guild_id.trim()
+          ? body.guild_id.trim()
+          : null;
+      const targetGuildId =
+        requestedGuildId ?? char.guild_id ?? (await resolveDefaultDiscordGuildId(botToken));
+
+      if (!targetGuildId) {
+        res.status(400).json({
+          error: 'Select a Discord server first (bot may be in multiple servers or none).',
+        });
+        return;
+      }
+
+      const sameGuild = char.guild_id === targetGuildId;
+      if (!sameGuild && char.guild_id && char.discord_role_id) {
+        await deleteDiscordRole({
+          guildId: char.guild_id,
+          roleId: char.discord_role_id,
+          botToken,
+        });
+      }
+
+      const roleId = await ensureMentionableCharacterRole({
+        guildId: targetGuildId,
+        name: char.name,
+        existingRoleId: sameGuild ? char.discord_role_id : null,
+        botToken,
+      });
+
+      if (!roleId) {
+        res.status(502).json({
+          error:
+            'Discord did not create the @Role. Make sure the bot is in that server and has Manage Roles permission.',
+        });
+        return;
+      }
+
+      const updated = await updateCharacter(char.id, {
+        guild_id: targetGuildId,
+        discord_role_id: roleId,
+      });
+      res.json({ character: updated ?? char, roleId });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });
     }
@@ -379,7 +552,17 @@ export function createApiApp() {
 
   app.delete('/api/characters/:id', requireWebAdminAuth, async (req: Request, res: Response) => {
     try {
-      const ok = await deleteCharacter(String(req.params.id));
+      const id = String(req.params.id);
+      const existing = await getCharacter(id);
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      if (botToken && existing?.guild_id && existing?.discord_role_id) {
+        await deleteDiscordRole({
+          guildId: existing.guild_id,
+          roleId: existing.discord_role_id,
+          botToken,
+        });
+      }
+      const ok = await deleteCharacter(id);
       if (!ok) {
         res.status(404).json({ error: 'Character not found.' });
         return;

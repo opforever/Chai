@@ -4,18 +4,73 @@ import type { AnswerLength, Character, CharacterGender } from '../core/types';
 import { apiFetch } from '../lib/apiClient';
 import { CharacterAvatar } from './CharacterAvatar';
 
+export interface DiscordGuildOption {
+  id: string;
+  name: string;
+}
+
 interface CharacterWizardModalProps {
   isOpen: boolean;
   editingCharacter: Character | null;
+  discordGuilds?: DiscordGuildOption[];
+  defaultGuildId?: string | null;
   onClose: () => void;
-  onSaved: (character: Character, greeting?: string) => void;
+  onSaved: (character: Character, greeting?: string, warning?: string | null) => void;
 }
 
 type WizardStep = 'page1' | 'intermediate' | 'page2' | 'advanced';
 
+async function compressAvatarFile(file: File): Promise<string> {
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () =>
+      typeof reader.result === 'string'
+        ? resolve(reader.result)
+        : reject(new Error('Could not read image file.'));
+    reader.onerror = () => reject(new Error('Could not read image file.'));
+    reader.readAsDataURL(file);
+  });
+
+  // Preserve animated GIFs if already under 750 KB; downscale static images for fast Discord webhook rendering
+  if (file.type === 'image/gif' && rawDataUrl.length <= 1_000_000) {
+    return rawDataUrl;
+  }
+
+  return new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 256;
+      const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim));
+      const width = Math.max(1, Math.round((img.width || maxDim) * scale));
+      const height = Math.max(1, Math.round((img.height || maxDim) * scale));
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(rawDataUrl);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+      const outputMime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+      const compressed = canvas.toDataURL(outputMime, 0.86);
+      // If PNG was large, fall back to compact JPEG
+      if (compressed.length > 300_000 && outputMime === 'image/png') {
+        resolve(canvas.toDataURL('image/jpeg', 0.86));
+      } else {
+        resolve(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+      }
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+}
+
 export function CharacterWizardModal({
   isOpen,
   editingCharacter,
+  discordGuilds = [],
+  defaultGuildId = null,
   onClose,
   onSaved,
 }: CharacterWizardModalProps) {
@@ -29,6 +84,7 @@ export function CharacterWizardModal({
   const [backstory, setBackstory] = useState('');
   const [answerLength, setAnswerLength] = useState<AnswerLength | ''>('');
   const [nsfwEnabled, setNsfwEnabled] = useState<boolean>(false);
+  const [guildId, setGuildId] = useState<string>('');
 
   const [speakingStyle, setSpeakingStyle] = useState('');
   const [exampleDialogue, setExampleDialogue] = useState('');
@@ -51,6 +107,7 @@ export function CharacterWizardModal({
       setBackstory(editingCharacter.backstory);
       setAnswerLength(editingCharacter.answer_length);
       setNsfwEnabled(editingCharacter.nsfw_enabled);
+      setGuildId(editingCharacter.guild_id || defaultGuildId || '');
       setSpeakingStyle(editingCharacter.speaking_style || '');
       setExampleDialogue(editingCharacter.example_dialogue || '');
       setCustomInstructions(editingCharacter.custom_instructions || '');
@@ -64,32 +121,36 @@ export function CharacterWizardModal({
       setBackstory('');
       setAnswerLength('');
       setNsfwEnabled(false);
+      setGuildId(defaultGuildId || discordGuilds[0]?.id || '');
       setSpeakingStyle('');
       setExampleDialogue('');
       setCustomInstructions('');
     }
-  }, [isOpen, editingCharacter]);
+  }, [isOpen, editingCharacter, defaultGuildId, discordGuilds]);
 
   if (!isOpen) return null;
 
-  const handleFileChange = (file: File | null) => {
+  const handleFileChange = async (file: File | null) => {
     if (!file) return;
     if (!file.type.startsWith('image/')) {
       setError('Please upload an image file (PNG, JPG, WebP, or GIF).');
       return;
     }
-    if (file.size > 2 * 1024 * 1024) {
-      setError('Image must be under 2 MB for web preview.');
+    if (file.size > 8 * 1024 * 1024) {
+      setError('Image must be under 8 MB.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setAvatarUrl(reader.result);
-        setError(null);
+    try {
+      const processed = await compressAvatarFile(file);
+      if (processed.length > 1_200_000) {
+        setError('Image is still too large after compression. Try a smaller PNG or JPEG.');
+        return;
       }
-    };
-    reader.readAsDataURL(file);
+      setAvatarUrl(processed);
+      setError(null);
+    } catch (err) {
+      setError((err as Error).message);
+    }
   };
 
   const handlePage1Submit = (e: React.FormEvent) => {
@@ -135,6 +196,7 @@ export function CharacterWizardModal({
       const payload = {
         name: name.trim(),
         avatar_url: avatarUrl.trim() || null,
+        guild_id: guildId.trim() || null,
         personality_traits: traits
           .split(',')
           .map((t) => t.trim())
@@ -164,7 +226,7 @@ export function CharacterWizardModal({
         throw new Error(data.error || 'Failed to save character.');
       }
 
-      onSaved(data.character, data.greeting);
+      onSaved(data.character, data.greeting, data.discordRoleWarning ?? null);
       onClose();
     } catch (err) {
       setError((err as Error).message);
@@ -469,6 +531,33 @@ export function CharacterWizardModal({
                   </label>
                 </div>
               </fieldset>
+
+              {discordGuilds.length > 0 && (
+                <div>
+                  <label
+                    htmlFor="char-guild-select"
+                    className="block text-xs font-medium text-slate-300 mb-1.5"
+                  >
+                    Discord Server (@Role mention)
+                  </label>
+                  <select
+                    id="char-guild-select"
+                    value={guildId}
+                    onChange={(e) => setGuildId(e.target.value)}
+                    className="w-full px-3.5 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+                  >
+                    <option value="">Global only (no Discord @Role)</option>
+                    {discordGuilds.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Automatically creates a mentionable <code className="text-slate-300">@{name.trim() || 'Character'}</code> role in that server.
+                  </p>
+                </div>
+              )}
 
               {!editingCharacter && (
                 <div className="pt-2 border-t border-slate-800">

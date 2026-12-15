@@ -25,14 +25,14 @@ export interface WorkingMemoryConfig {
 }
 
 export const DEFAULT_MEMORY_CONFIG: WorkingMemoryConfig = {
-  maxWorkingMessages: 12,
-  maxWorkingTokens: 1600,
-  maxSummaryTokens: 420,
-  maxStoredFacts: 40,
-  maxInjectedFacts: 8,
-  maxFactsTokens: 340,
-  maxTotalInputTokens: 3400,
-  consolidationThreshold: 4,
+  maxWorkingMessages: 36,
+  maxWorkingTokens: 9000,
+  maxSummaryTokens: 1800,
+  maxStoredFacts: 120,
+  maxInjectedFacts: 20,
+  maxFactsTokens: 1200,
+  maxTotalInputTokens: 16000,
+  consolidationThreshold: 6,
 };
 
 /**

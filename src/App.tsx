@@ -4,7 +4,10 @@ import type { Character } from './core/types';
 import { AuthGate } from './components/AuthGate';
 import { CharacterInspectModal } from './components/CharacterInspectModal';
 import { CharactersView } from './components/CharactersView';
-import { CharacterWizardModal } from './components/CharacterWizardModal';
+import {
+  CharacterWizardModal,
+  type DiscordGuildOption,
+} from './components/CharacterWizardModal';
 import { DeployIntegrationsView } from './components/DeployIntegrationsView';
 import { SimulatorMemoryView } from './components/SimulatorMemoryView';
 import { apiFetch, setAuthToken, setOnUnauthorized } from './lib/apiClient';
@@ -28,6 +31,9 @@ export default function App() {
     greeting: string;
   } | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [discordGuilds, setDiscordGuilds] = useState<DiscordGuildOption[]>([]);
+  const [defaultGuildId, setDefaultGuildId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     setOnUnauthorized(() => {
@@ -35,6 +41,18 @@ export default function App() {
       setCharacters([]);
     });
     return () => setOnUnauthorized(null);
+  }, []);
+
+  const loadDiscordGuilds = useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/discord/guilds');
+      if (!res.ok) return;
+      const data = await res.json();
+      setDiscordGuilds((data.guilds ?? []) as DiscordGuildOption[]);
+      setDefaultGuildId((data.defaultGuildId ?? null) as string | null);
+    } catch {
+      // Non-fatal if Discord bot is not yet configured
+    }
   }, []);
 
   const loadCharacters = useCallback(async () => {
@@ -69,8 +87,9 @@ export default function App() {
   useEffect(() => {
     if (authenticated) {
       void loadCharacters();
+      void loadDiscordGuilds();
     }
-  }, [authenticated, loadCharacters]);
+  }, [authenticated, loadCharacters, loadDiscordGuilds]);
 
   const handleAuthenticated = (token: string) => {
     setAuthToken(token);
@@ -115,7 +134,11 @@ export default function App() {
     }
   };
 
-  const handleCharacterSaved = (saved: Character, greeting?: string) => {
+  const handleCharacterSaved = (
+    saved: Character,
+    greeting?: string,
+    warning?: string | null
+  ) => {
     setCharacters((prev) => {
       const exists = prev.some((c) => c.id === saved.id);
       if (exists) {
@@ -124,10 +147,30 @@ export default function App() {
       return [saved, ...prev];
     });
     setSelectedCharacterId(saved.id);
+    setNotice(warning ?? null);
     if (greeting) {
       setRecentSpawn({ character: saved, greeting });
       setActiveTab('simulator');
     }
+  };
+
+  const handleSyncRole = async (char: Character) => {
+    setError(null);
+    setNotice(null);
+    const targetGuild = char.guild_id || defaultGuildId || discordGuilds[0]?.id || null;
+    const res = await apiFetch(`/api/characters/${char.id}/sync-role`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ guild_id: targetGuild }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      setError(data.error || 'Could not sync Discord @Role.');
+      return;
+    }
+    const updated = data.character as Character;
+    setCharacters((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+    setNotice(`Mentionable @${updated.name} role is now ready in Discord.`);
   };
 
   const handleChatWith = (char: Character) => {
@@ -271,12 +314,27 @@ export default function App() {
             </div>
           )}
 
+          {notice && (
+            <div className="mb-6 px-4 py-3 rounded-lg bg-indigo-950/60 border border-indigo-700/60 text-sm text-indigo-100 flex items-center justify-between gap-3">
+              <span>{notice}</span>
+              <button
+                type="button"
+                onClick={() => setNotice(null)}
+                className="text-xs text-indigo-300 hover:text-white"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
           {activeTab === 'characters' && (
             <CharactersView
               characters={characters}
               loading={loading}
+              discordGuilds={discordGuilds}
               onCreateNew={handleOpenCreate}
               onSeedStarter={handleSeedStarter}
+              onSyncRole={handleSyncRole}
               onInspect={setInspectingCharacter}
               onEdit={handleOpenEdit}
               onDelete={handleDeleteCharacter}
@@ -309,6 +367,8 @@ export default function App() {
       <CharacterWizardModal
         isOpen={wizardOpen}
         editingCharacter={editingCharacter}
+        discordGuilds={discordGuilds}
+        defaultGuildId={defaultGuildId}
         onClose={() => setWizardOpen(false)}
         onSaved={handleCharacterSaved}
       />

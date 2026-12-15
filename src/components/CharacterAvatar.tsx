@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 interface CharacterAvatarProps {
   name: string;
@@ -18,6 +18,10 @@ export function CharacterAvatar({
   size = 'md',
 }: CharacterAvatarProps) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [avatarUrl]);
 
   const initials = name
     .trim()

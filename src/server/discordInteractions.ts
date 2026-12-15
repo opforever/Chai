@@ -17,12 +17,15 @@ import {
   getCharacterDraft,
   getWebhookMessageCharacter,
   listCharacters,
+  updateCharacter,
 } from './db.js';
 import {
   buildCharacterMessageComponents,
   createMentionableCharacterRole,
+  deleteDiscordRole,
   deleteOriginalInteractionResponse,
   editOriginalInteractionResponse,
+  ensureMentionableCharacterRole,
   getPublicAppBaseUrl,
   sendCharacterWebhookMessage,
   triggerChannelTyping,
@@ -355,6 +358,7 @@ async function runCharacterReplyInteraction(params: {
         characterId: char.id,
         username: char.name,
         avatarUrl: char.avatar_url,
+        avatarVersion: char.updated_at,
         content: formattedContent,
         components: buildCharacterMessageComponents(char.id),
         botToken,
@@ -431,6 +435,7 @@ async function runCharacterReplyInteraction(params: {
       characterId: char.id,
       username: char.name,
       avatarUrl: char.avatar_url,
+      avatarVersion: char.updated_at,
       content: quoteUserMessage
         ? `> *${username}: ${userMessage.slice(0, 120)}*\n${result.reply}`
         : result.reply,
@@ -660,6 +665,22 @@ export async function handleDiscordInteraction(
       }
 
       const botToken = process.env.DISCORD_BOT_TOKEN;
+      let activeRoleId = char.discord_role_id;
+      if (botToken && guildId && !activeRoleId) {
+        const createdRoleId = await ensureMentionableCharacterRole({
+          guildId,
+          name: char.name,
+          botToken,
+        });
+        if (createdRoleId) {
+          activeRoleId = createdRoleId;
+          await updateCharacter(char.id, {
+            guild_id: char.guild_id ?? guildId,
+            discord_role_id: createdRoleId,
+          });
+        }
+      }
+
       if (botToken && channelId !== 'dm') {
         await sendCharacterWebhookMessage({
           channelId,
@@ -667,16 +688,18 @@ export async function handleDiscordInteraction(
           characterId: char.id,
           username: char.name,
           avatarUrl: char.avatar_url,
+          avatarVersion: char.updated_at,
           content: formatSpawnGreeting(char, `<@${userId}>`),
           components: buildCharacterMessageComponents(char.id, getDashboardUrl(char.id)),
           botToken,
         });
       }
 
+      const mentionText = activeRoleId ? `<@&${activeRoleId}>` : `\`@${char.name}\``;
       return {
         type: DISCORD_RESPONSE_TYPE.CHANNEL_MESSAGE_WITH_SOURCE,
         data: {
-          content: `Summoned **${char.name}** to this channel. Click **Reply** on their message, use \`/talk\`, or mention \`@${char.name}\`!`,
+          content: `Summoned **${char.name}** to this channel. Click **Reply** on their message, use \`/talk\`, or mention ${mentionText}!`,
           flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
         },
       };
@@ -771,6 +794,15 @@ export async function handleDiscordInteraction(
             flags: DISCORD_MESSAGE_FLAG_EPHEMERAL,
           },
         };
+      }
+      const botToken = process.env.DISCORD_BOT_TOKEN;
+      const roleGuildId = char.guild_id ?? guildId;
+      if (botToken && roleGuildId && char.discord_role_id) {
+        await deleteDiscordRole({
+          guildId: roleGuildId,
+          roleId: char.discord_role_id,
+          botToken,
+        });
       }
       await deleteCharacter(char.id);
       return {
@@ -969,6 +1001,7 @@ export async function handleDiscordInteraction(
           characterId: created.id,
           username: created.name,
           avatarUrl: created.avatar_url,
+          avatarVersion: created.updated_at,
           content: greeting,
           components: continueBtnRow,
           botToken,

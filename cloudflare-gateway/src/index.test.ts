@@ -227,3 +227,107 @@ test('DiscordGatewayDO completes HELLO -> IDENTIFY -> READY -> MESSAGE_CREATE re
     (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
   }
 });
+
+test('DiscordGatewayDO ignores delayed close events from old socket during /reconnect', async () => {
+  const storageMap = new Map<string, unknown>();
+  const fakeState = {
+    blockConcurrencyWhile: async (fn: () => Promise<void>) => {
+      await fn();
+    },
+    storage: {
+      get: async <T>(key: string) => storageMap.get(key) as T | undefined,
+      put: async (key: string, val: unknown) => {
+        storageMap.set(key, val);
+      },
+      delete: async (keys: string | string[]) => {
+        for (const k of Array.isArray(keys) ? keys : [keys]) {
+          storageMap.delete(k);
+        }
+      },
+      setAlarm: async () => {},
+    },
+  } as unknown as DurableObjectState;
+
+  const sockets: AsyncMockWebSocket[] = [];
+  class AsyncMockWebSocket {
+    static OPEN = 1;
+    static CONNECTING = 0;
+    readyState = 1;
+    sent: string[] = [];
+    listeners = new Map<string, Array<(ev: unknown) => void>>();
+    constructor(public url: string) {
+      sockets.push(this);
+    }
+    addEventListener(type: string, cb: (ev: unknown) => void) {
+      const arr = this.listeners.get(type) ?? [];
+      arr.push(cb);
+      this.listeners.set(type, arr);
+    }
+    send(data: string) {
+      this.sent.push(data);
+    }
+    close(code?: number, reason?: string) {
+      this.readyState = 3;
+      // Fire close asynchronously AFTER new socket is created, matching Cloudflare Workers runtime
+      setTimeout(() => {
+        this.emit('close', { code: code ?? 1000, reason: reason ?? '' });
+      }, 5);
+    }
+    emit(type: string, ev: unknown) {
+      for (const cb of this.listeners.get(type) ?? []) cb(ev);
+    }
+  }
+
+  const origWs = globalThis.WebSocket;
+  (globalThis as unknown as { WebSocket: unknown }).WebSocket = AsyncMockWebSocket;
+
+  try {
+    const { DiscordGatewayDO } = await import('./index.js');
+    const doInstance = new DiscordGatewayDO(fakeState, {
+      DISCORD_GATEWAY: {} as DurableObjectNamespace,
+      DISCORD_BOT_TOKEN: 'test-token',
+      VERCEL_RELAY_URL: 'https://chai-eight-psi.vercel.app',
+    });
+
+    // Initial connect
+    const p1 = doInstance.fetch(new Request('https://harborcord-gateway.workers.dev/'));
+    await new Promise((r) => setTimeout(r, 10));
+    sockets[0].emit('message', { data: JSON.stringify({ op: 10, d: { heartbeat_interval: 41250 } }) });
+    sockets[0].emit('message', {
+      data: JSON.stringify({
+        op: 0,
+        s: 1,
+        t: 'READY',
+        d: { session_id: 's1', user: { id: 'b1', username: 'Chai AI' } },
+      }),
+    });
+    await p1;
+
+    // Trigger /reconnect while connected — old socket closes asynchronously 5ms later
+    const p2 = doInstance.fetch(new Request('https://harborcord-gateway.workers.dev/reconnect'));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sockets.length, 2);
+
+    sockets[1].emit('message', { data: JSON.stringify({ op: 10, d: { heartbeat_interval: 41250 } }) });
+    sockets[1].emit('message', {
+      data: JSON.stringify({
+        op: 0,
+        s: 1,
+        t: 'READY',
+        d: { session_id: 's2', user: { id: 'b1', username: 'Chai AI' } },
+      }),
+    });
+
+    const res2 = await p2;
+    const json2 = (await res2.json()) as {
+      connected: boolean;
+      lastError: string | null;
+      hasSession: boolean;
+    };
+    assert.equal(json2.connected, true);
+    assert.equal(json2.lastError, null);
+    assert.equal(json2.hasSession, true);
+  } finally {
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = origWs;
+  }
+});

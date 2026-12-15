@@ -125,16 +125,16 @@ test('evictExcessFacts bounds stored facts to maxStoredFacts', () => {
 });
 
 test('assemblePromptContext guarantees total input tokens <= maxTotalInputTokens even under heavy load', () => {
-  const hugeSummary = 'Long backstory event '.repeat(300);
-  const manyMessages = Array.from({ length: 30 }, (_, i) =>
-    makeMsg(i, `Turn ${i}: ${'lore details and dialogue '.repeat(12)}`, i % 2 === 0 ? 'user' : 'assistant')
+  const hugeSummary = 'Long backstory event '.repeat(900);
+  const manyMessages = Array.from({ length: 50 }, (_, i) =>
+    makeMsg(i, `Turn ${i}: ${'lore details and dialogue '.repeat(35)}`, i % 2 === 0 ? 'user' : 'assistant')
   );
-  const manyFacts = Array.from({ length: 40 }, (_, i) =>
+  const manyFacts = Array.from({ length: 120 }, (_, i) =>
     makeFact(i, `Important persistent memory fact number ${i} about the guild`, 7)
   );
 
   const assembled = assemblePromptContext({
-    systemPrompt: 'You are Luna. '.repeat(200),
+    systemPrompt: 'You are Luna. '.repeat(400),
     rollingSummary: hugeSummary,
     facts: manyFacts,
     workingMessages: manyMessages,

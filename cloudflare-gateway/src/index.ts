@@ -91,15 +91,15 @@ export class DiscordGatewayDO implements DurableObject {
       this.lastError = null;
       this.lastHint = null;
       await this.state.storage.delete(['sessionId', 'resumeGatewayUrl', 'seq']);
-      await this.closeSocket(4000, 'Manual reconnect');
+      await this.closeSocket(1000, 'Manual reconnect');
       if (token) {
         await this.ensureConnected();
-        await this.waitForConnectionSettle(2_000);
+        await this.waitForConnectionSettle(3_000);
       }
     } else if (!this.connected && token) {
       await this.ensureConnected();
       if (url.hostname !== 'gateway.internal') {
-        await this.waitForConnectionSettle(1_600);
+        await this.waitForConnectionSettle(2_500);
       }
     }
 
@@ -176,10 +176,12 @@ export class DiscordGatewayDO implements DurableObject {
       this.ackPending = false;
 
       ws.addEventListener('message', (event) => {
+        if (this.ws !== ws) return;
         void this.handleMessage(String(event.data));
       });
 
       ws.addEventListener('close', (event) => {
+        if (this.ws !== ws) return;
         this.connected = false;
         this.ws = null;
         const info = classifyDiscordCloseCode(event.code, event.reason);
@@ -202,6 +204,7 @@ export class DiscordGatewayDO implements DurableObject {
       });
 
       ws.addEventListener('error', () => {
+        if (this.ws !== ws) return;
         this.connected = false;
         this.lastError = 'Discord Gateway WebSocket error';
       });
@@ -221,13 +224,14 @@ export class DiscordGatewayDO implements DurableObject {
 
   private async closeSocket(code: number, reason: string): Promise<void> {
     this.connected = false;
-    if (this.ws) {
+    const current = this.ws;
+    this.ws = null;
+    if (current) {
       try {
-        this.ws.close(code, reason);
+        current.close(code, reason);
       } catch {
         // ignore
       }
-      this.ws = null;
     }
   }
 
@@ -383,6 +387,10 @@ export class DiscordGatewayDO implements DurableObject {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === '/favicon.ico') {
+      return new Response(null, { status: 204 });
+    }
     const id = env.DISCORD_GATEWAY.idFromName('harborcord-singleton');
     const stub = env.DISCORD_GATEWAY.get(id);
     return stub.fetch(request);
