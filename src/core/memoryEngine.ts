@@ -31,7 +31,7 @@ export const DEFAULT_MEMORY_CONFIG: WorkingMemoryConfig = {
   maxStoredFacts: 120,
   maxInjectedFacts: 20,
   maxFactsTokens: 1200,
-  maxTotalInputTokens: 16000,
+  maxTotalInputTokens: 64000,
   consolidationThreshold: 6,
 };
 
@@ -324,10 +324,9 @@ export function assemblePromptContext(params: AssemblePromptParams): AssembledPr
   const config = params.config ?? DEFAULT_MEMORY_CONFIG;
   const nowMs = params.nowMs ?? Date.now();
 
-  const safeSystem = clampTextToTokens(
-    params.systemPrompt,
-    Math.min(1100, Math.floor(config.maxTotalInputTokens * 0.45))
-  );
+  const minTurnReserve = Math.min(450, Math.floor(config.maxTotalInputTokens * 0.25));
+  const maxSystemCap = Math.max(200, config.maxTotalInputTokens - minTurnReserve);
+  const safeSystem = clampTextToTokens(params.systemPrompt, maxSystemCap);
   const systemTokens = estimateTokens(safeSystem);
 
   const summaryCap = Math.min(
@@ -376,7 +375,8 @@ export function assemblePromptContext(params: AssemblePromptParams): AssembledPr
   const trimmed = trimWorkingWindow(params.workingMessages, boundedConfig);
   const wasTrimmed =
     trimmed.evicted.length > 0 ||
-    estimateTokens(params.rollingSummary) > config.maxSummaryTokens;
+    estimateTokens(params.systemPrompt) > maxSystemCap ||
+    estimateTokens(params.rollingSummary) > summaryCap;
 
   const memorySections: string[] = [safeSystem];
   if (safeSummary) {

@@ -1738,5 +1738,95 @@ test('Web API creates and updates characters with unlimited traits, backstory, a
   }
 });
 
+test('Discord message event passes complete 30KB+ risha_persona.json backstory and husSON lore to TokenHarbor without truncation', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { createCharacter, deleteCharacter } = await import('./db');
+  const { handleDiscordMessageEvent } = await import('./discordMessageHandler');
+
+  const personaJson = fs.readFileSync(path.resolve(process.cwd(), 'risha_persona.json'), 'utf8');
+  const origFetch = globalThis.fetch;
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origThKey = process.env.TOKENHARBOR_API_KEY;
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token';
+  process.env.TOKENHARBOR_API_KEY = 'test-th-key';
+
+  const capturedSystemPrompts: string[] = [];
+  const created = await createCharacter({
+    creator_user_id: 'user-husson',
+    creator_username: 'husSON',
+    guild_id: 'guild-risha-test',
+    name: 'ℜ𝔦𝔰𝔥𝔞𝔴',
+    personality_traits: ['sharp-tongued', 'protective'],
+    gender: 'Female',
+    appearance: 'Pakistani girl from Lahore living in Dubai.',
+    backstory: personaJson,
+    answer_length: 'short',
+    nsfw_enabled: false,
+    discord_role_id: '9911223344',
+  });
+
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url = String(input);
+    if (url.includes('/chat/completions')) {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      capturedSystemPrompts.push(body.messages?.[0]?.content || '');
+      return new Response(
+        JSON.stringify({
+          model: 'deepseek-v4.1-flash:free',
+          choices: [{ message: { content: 'broh ofc ik husson co admin of robloxistan' } }],
+          usage: { prompt_tokens: 9000, completion_tokens: 12, total_tokens: 9012 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/channels/chan-risha-test/webhooks') && (!init?.method || init.method === 'GET')) {
+      return new Response(
+        JSON.stringify([{ id: 'wh-risha', token: 'tok-risha', name: 'HarborCord Personas' }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/webhooks/wh-risha/tok-risha')) {
+      return new Response(JSON.stringify({ id: 'msg-risha-reply-1' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({}), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  try {
+    const outcome = await handleDiscordMessageEvent({
+      id: 'msg-user-husson-1',
+      channel_id: 'chan-risha-test',
+      guild_id: 'guild-risha-test',
+      content: '<@&9911223344> dyk whose husson 💔 ?',
+      author: {
+        id: 'user-husson',
+        username: 'opforever',
+        global_name: 'husSON',
+      },
+    });
+
+    assert.equal(outcome.handled, true);
+    const chatSystemPrompt = capturedSystemPrompts[0] || '';
+    assert.ok(chatSystemPrompt.includes('husSON (opforever / Hussain)'));
+    assert.ok(chatSystemPrompt.includes('Current user talking to you: husSON (@opforever)'));
+    assert.ok(chatSystemPrompt.includes('THE WALLS AND MEDDLE ABOUT DFGHYUJIO'));
+  } finally {
+    await deleteCharacter(created.id);
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    if (origThKey === undefined) delete process.env.TOKENHARBOR_API_KEY;
+    else process.env.TOKENHARBOR_API_KEY = origThKey;
+  }
+});
+
 
 

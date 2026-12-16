@@ -192,3 +192,52 @@ test('assemblePromptContext never overflows even with a tight custom maxTotalInp
     `Expected ${assembled.budget.totalTokens} <= ${tightConfig.maxTotalInputTokens}`
   );
 });
+
+test('assemblePromptContext preserves 100% of massive 30KB+ persona JSON backstories without truncating relationships', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { buildCharacterSystemPrompt } = await import('./characterPrompt');
+  const personaJson = fs.readFileSync(path.resolve(process.cwd(), 'risha_persona.json'), 'utf8');
+
+  const systemPrompt = buildCharacterSystemPrompt(
+    {
+      id: 'char-risha',
+      creator_user_id: 'u-1',
+      creator_username: 'husSON',
+      guild_id: 'g-1',
+      name: 'ℜ𝔦𝔰𝔥𝔞𝔴',
+      avatar_url: null,
+      personality_traits: ['quick-witted', 'protective'],
+      gender: 'Female',
+      appearance: 'Pakistani girl from Lahore living in Dubai.',
+      backstory: personaJson,
+      answer_length: 'short',
+      nsfw_enabled: false,
+      speaking_style: 'Lowercase, broh, Roman Urdu.',
+      example_dialogue: '',
+      custom_instructions: '',
+      discord_role_id: null,
+      is_public: true,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    },
+    'husSON (@opforever)'
+  );
+
+  // Verify both at the previous 16200 DB setting AND at the new 64000 default
+  for (const ceiling of [16200, DEFAULT_MEMORY_CONFIG.maxTotalInputTokens]) {
+    const assembled = assemblePromptContext({
+      systemPrompt,
+      rollingSummary: '',
+      facts: [],
+      workingMessages: [makeMsg(1, 'dyk whose husson')],
+      currentUserMessage: { authorName: 'husSON (@opforever)', content: 'dyk whose husson' },
+      config: { ...DEFAULT_MEMORY_CONFIG, maxTotalInputTokens: ceiling },
+    });
+
+    const sysContent = assembled.messages[0].content;
+    assert.ok(sysContent.includes('husSON (opforever / Hussain)'), `Missing husSON lore at ceiling ${ceiling}`);
+    assert.ok(sysContent.includes('few_shot_dialogue_examples'), `Missing end-of-JSON examples at ceiling ${ceiling}`);
+    assert.ok(sysContent.includes('Current user talking to you: husSON (@opforever)'), `Missing speaker name at ceiling ${ceiling}`);
+  }
+});

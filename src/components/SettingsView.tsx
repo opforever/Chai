@@ -490,7 +490,7 @@ export function SettingsView({
                 step={500}
                 value={form.memoryMaxTotalInputTokens}
                 onChange={(e) =>
-                  updateField('memoryMaxTotalInputTokens', Number(e.target.value) || 16000)
+                  updateField('memoryMaxTotalInputTokens', Number(e.target.value) || 64000)
                 }
                 className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
               />

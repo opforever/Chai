@@ -157,7 +157,12 @@ export async function handleDiscordMessageEvent(
     effectiveContent = `[Replying to ${event.referenced_message.author.username}: "${parentSnippet}"]\n${match.cleanedContent}`;
   }
 
-  const speakerName = event.author.global_name || event.author.username || 'User';
+  const displayName = (event.author.global_name || '').trim();
+  const rawUsername = (event.author.username || '').trim();
+  const speakerName =
+    displayName && rawUsername && displayName.toLowerCase() !== rawUsername.toLowerCase()
+      ? `${displayName} (@${rawUsername})`
+      : displayName || rawUsername || 'User';
   const delivery: {
     method: 'webhook' | 'fallback_reply' | 'failed' | 'no_token';
   } = {

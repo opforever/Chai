@@ -16,7 +16,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   memoryMaxStoredFacts: 120,
   memoryMaxInjectedFacts: 20,
   memoryMaxFactsTokens: 1200,
-  memoryMaxTotalInputTokens: 16000,
+  memoryMaxTotalInputTokens: 64000,
   memoryConsolidationThreshold: 6,
   defaultGuildId: '',
   discordTestChannelId: '',

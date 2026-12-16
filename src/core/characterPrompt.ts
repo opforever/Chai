@@ -42,7 +42,6 @@ export function buildCharacterSystemPrompt(
     `- Gender: ${character.gender}`,
     `- Personality Traits: ${traits}`,
     `- Appearance: ${character.appearance}`,
-    `- Backstory: ${character.backstory}`,
   ];
 
   if (character.speaking_style?.trim()) {
@@ -62,8 +61,16 @@ export function buildCharacterSystemPrompt(
     character.nsfw_enabled
       ? `- Mature/NSFW themes are allowed if consensual and appropriate for age-restricted Discord channels, while still respecting absolute safety laws.`
       : `- Keep content strictly SFW (safe for work). Politely deflect explicit or NSFW requests in character.`,
-    `- Use your Episodic Conversation Summary and Known Long-Term Facts seamlessly without breaking immersion.`
+    `- Use your Episodic Conversation Summary, Known Long-Term Facts, and Backstory & Lore seamlessly without breaking immersion.`
   );
+
+  if (character.backstory?.trim()) {
+    lines.push(
+      `## Backstory & Lore`,
+      `Treat every detail below (including any structured JSON fields, aliases, relationships, friends, usernames, and server lore) as your real lived memories and personal knowledge:`,
+      character.backstory.trim()
+    );
+  }
 
   return lines.join('\n');
 }
@@ -98,7 +105,6 @@ export function buildDebateSystemPrompt(params: {
     `- Gender: ${character.gender}`,
     `- Personality Traits: ${traits}`,
     `- Appearance: ${character.appearance}`,
-    `- Backstory: ${character.backstory}`,
   ];
 
   if (character.speaking_style?.trim()) {
@@ -124,6 +130,14 @@ export function buildDebateSystemPrompt(params: {
       ? `- Keep debate banter sharp and in-character while respecting safety laws.`
       : `- Keep content SFW (safe for work).`
   );
+
+  if (character.backstory?.trim()) {
+    lines.push(
+      `## Backstory & Lore`,
+      `Treat every detail below as your real lived memories and personal knowledge:`,
+      character.backstory.trim()
+    );
+  }
 
   return lines.join('\n');
 }
