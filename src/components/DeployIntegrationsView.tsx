@@ -8,8 +8,15 @@ interface HealthStatus {
   databaseError: string | null;
   tokenHarbor: {
     configured: boolean;
+    provider?: 'tokenharbor' | 'electronhub';
+    providerLabel?: string;
+    apiKeyEnvName?: string;
     baseUrl: string;
     model: string;
+    providers?: {
+      tokenharbor: { configured: boolean };
+      electronhub: { configured: boolean };
+    };
   };
   discord: {
     applicationIdConfigured: boolean;
@@ -111,14 +118,16 @@ export function DeployIntegrationsView() {
       {/* Status Grid */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-2">
-          <div className="text-xs font-medium text-slate-400">TokenHarbor LLM</div>
+          <div className="text-xs font-medium text-slate-400">
+            {health?.tokenHarbor.providerLabel || 'TokenHarbor'} LLM
+          </div>
           <div className="text-sm font-display font-semibold text-slate-100">
             {health?.tokenHarbor.model || 'deepseek-v4.1-flash:free'}
           </div>
           <p className="text-xs text-slate-400">
             {health?.tokenHarbor.configured
-              ? 'Server API key configured'
-              : 'Set TOKENHARBOR_API_KEY in server env'}
+              ? `${health.tokenHarbor.apiKeyEnvName || 'TOKENHARBOR_API_KEY'} configured`
+              : `Set ${health?.tokenHarbor.apiKeyEnvName || 'TOKENHARBOR_API_KEY'} in server env`}
           </p>
           <div className="pt-2">
             <button

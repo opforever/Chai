@@ -6,8 +6,11 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   debateDefaultRounds: 3,
   debateMinTurnWords: 55,
   debateDelayMs: 400,
+  aiProvider: 'tokenharbor',
   tokenHarborBaseUrl: '',
   tokenHarborModel: '',
+  electronHubBaseUrl: '',
+  electronHubModel: '',
   aiTemperature: 0.85,
   aiTimeoutMs: 15000,
   memoryMaxWorkingMessages: 36,
@@ -117,8 +120,14 @@ export function sanitizeAppSettings(
     debateDefaultRounds,
     debateMinTurnWords: clampInt(src.debateMinTurnWords, base.debateMinTurnWords, 15, 500),
     debateDelayMs: clampInt(src.debateDelayMs, base.debateDelayMs, 0, 30000),
+    aiProvider:
+      src.aiProvider === 'electronhub' || src.aiProvider === 'tokenharbor'
+        ? src.aiProvider
+        : base.aiProvider,
     tokenHarborBaseUrl: cleanUrl(src.tokenHarborBaseUrl, base.tokenHarborBaseUrl),
     tokenHarborModel: cleanText(src.tokenHarborModel, base.tokenHarborModel, 160),
+    electronHubBaseUrl: cleanUrl(src.electronHubBaseUrl, base.electronHubBaseUrl),
+    electronHubModel: cleanText(src.electronHubModel, base.electronHubModel, 160),
     aiTemperature: clampFloat(src.aiTemperature, base.aiTemperature, 0, 2),
     aiTimeoutMs: clampInt(src.aiTimeoutMs, base.aiTimeoutMs, 3000, 60000),
     memoryMaxWorkingMessages,

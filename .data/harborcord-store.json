@@ -110,63 +110,63 @@
       "guild_id": "guild-summon-1",
       "webhook_id": "wh-1",
       "webhook_token": "wh-tok-1",
-      "active_character_id": "299413d2-327b-4e25-9aaf-a280b88be426",
+      "active_character_id": "9197992e-9141-4903-9251-02a9aa321968",
       "created_at": "2026-12-15T10:33:58.810Z",
-      "updated_at": "2026-12-16T09:44:14.967Z"
+      "updated_at": "2026-12-19T01:51:54.846Z"
     },
     {
       "channel_id": "ch-noise-1",
       "guild_id": "g-noise-1",
       "webhook_id": "wh-n1",
       "webhook_token": "tok-n1",
-      "active_character_id": "d7bd3263-c6d3-4866-97ab-0c346137126d",
+      "active_character_id": "71aa0b75-37ea-4a49-9bae-a041858cba47",
       "created_at": "2026-12-15T12:53:42.903Z",
-      "updated_at": "2026-12-16T09:44:16.079Z"
+      "updated_at": "2026-12-19T01:51:55.937Z"
     },
     {
       "channel_id": "ch-debate-1",
       "guild_id": "g-debate-1",
       "webhook_id": "wh-deb-1",
       "webhook_token": "tok-deb-1",
-      "active_character_id": "22f9feb7-4b85-45eb-b64b-29b4c15b8957",
+      "active_character_id": "86dc6468-7679-4080-9175-97d2b4acd8fd",
       "created_at": "2026-12-15T12:53:42.913Z",
-      "updated_at": "2026-12-16T09:44:16.516Z"
+      "updated_at": "2026-12-19T01:51:56.362Z"
     },
     {
       "channel_id": "ch-halt-1",
       "guild_id": "g-halt-1",
       "webhook_id": "wh-h1",
       "webhook_token": "tok-h1",
-      "active_character_id": "21825407-0b17-4e58-b673-09372235aada",
+      "active_character_id": "0e27ff86-8229-4943-87ce-397cd2259759",
       "created_at": "2026-12-15T13:21:08.698Z",
-      "updated_at": "2026-12-16T09:44:16.560Z"
+      "updated_at": "2026-12-19T01:51:56.408Z"
     },
     {
       "channel_id": "ch-chunk",
       "guild_id": "g-chunk",
       "webhook_id": "wh-c1",
       "webhook_token": "tok-c1",
-      "active_character_id": "c6bed5f1-e4bf-4340-8249-be25aaf345b2",
+      "active_character_id": "c1a7650f-b231-422c-8168-54d01e5d0919",
       "created_at": "2026-12-15T13:47:20.216Z",
-      "updated_at": "2026-12-16T09:44:16.742Z"
+      "updated_at": "2026-12-19T01:51:56.561Z"
     },
     {
       "channel_id": "ch-reply-clean",
       "guild_id": "g-reply-clean",
       "webhook_id": "wh-rc1",
       "webhook_token": "tok-rc1",
-      "active_character_id": "87684f79-2ef2-4c7a-9e57-295f47d4b835",
+      "active_character_id": "6291e42c-8819-4ad2-8244-6cc114756ee3",
       "created_at": "2026-12-15T14:52:23.745Z",
-      "updated_at": "2026-12-16T09:44:16.786Z"
+      "updated_at": "2026-12-19T01:51:56.603Z"
     },
     {
       "channel_id": "chan-risha-test",
       "guild_id": "guild-risha-test",
       "webhook_id": "wh-risha",
       "webhook_token": "tok-risha",
-      "active_character_id": "4ca03cb3-c589-4f78-87fc-094336b1a84b",
+      "active_character_id": "104a4c94-cca8-465e-9d53-01d3eb1e3e7c",
       "created_at": "2026-12-16T09:43:51.532Z",
-      "updated_at": "2026-12-16T09:44:16.819Z"
+      "updated_at": "2026-12-19T01:51:56.629Z"
     }
   ],
   "webhookMessages": [],
@@ -175,7 +175,7 @@
   "memoryFacts": [],
   "activityLogs": [
     {
-      "id": "32ec8a41-6508-4056-a032-397af3ddb4e0",
+      "id": "ac8107ca-e2f8-449b-a216-643e1a11a697",
       "level": "info",
       "source": "gateway",
       "title": "Replied as ℜ𝔦𝔰𝔥𝔞𝔴 (role_mention)",
@@ -183,7 +183,7 @@
       "channel_id": "chan-risha-test",
       "character_name": "ℜ𝔦𝔰𝔥𝔞𝔴",
       "latency_ms": 12,
-      "created_at": "2026-12-16T09:44:16.825Z"
+      "created_at": "2026-12-19T01:51:56.636Z"
     }
   ],
   "settings": {
@@ -191,8 +191,11 @@
     "debateDefaultRounds": 3,
     "debateMinTurnWords": 55,
     "debateDelayMs": 400,
+    "aiProvider": "tokenharbor",
     "tokenHarborBaseUrl": "",
     "tokenHarborModel": "",
+    "electronHubBaseUrl": "",
+    "electronHubModel": "",
     "aiTemperature": 0.85,
     "aiTimeoutMs": 15000,
     "memoryMaxWorkingMessages": 36,
@@ -208,11 +211,11 @@
     "publicAppUrl": "",
     "allowPlainMentionInDiscord": true,
     "quoteSlashTalkPrompt": true,
-    "updated_at": "2026-12-16T09:44:16.789Z"
+    "updated_at": "2026-12-19T01:51:56.657Z"
   },
   "debateSessions": [
     {
-      "id": "27c4363c-bac9-44c0-943b-59c0a6c85f51",
+      "id": "36901886-4920-4265-94c1-56bf3e1b41c3",
       "scope_key": "channel:ch-chunk",
       "channel_id": "ch-chunk",
       "character_a_name": "ChunkA",
@@ -224,8 +227,8 @@
       "current_round": 2,
       "turns_completed": 4,
       "total_rounds": 2,
-      "started_at": "2026-12-16T09:44:16.645Z",
-      "updated_at": "2026-12-16T09:44:16.748Z"
+      "started_at": "2026-12-19T01:51:56.479Z",
+      "updated_at": "2026-12-19T01:51:56.565Z"
     }
   ],
   "debateCheckpoints": []

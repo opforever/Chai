@@ -2,6 +2,8 @@ export type CharacterGender = 'Male' | 'Female' | 'Non-binary' | 'Other';
 
 export type AnswerLength = 'short' | 'medium' | 'long' | 'very_long';
 
+export type LlmProvider = 'tokenharbor' | 'electronhub';
+
 export type FactCategory =
   | 'user_trait'
   | 'relationship'
@@ -228,8 +230,11 @@ export interface AppSettings {
   debateDefaultRounds: number;
   debateMinTurnWords: number;
   debateDelayMs: number;
+  aiProvider: LlmProvider;
   tokenHarborBaseUrl: string;
   tokenHarborModel: string;
+  electronHubBaseUrl: string;
+  electronHubModel: string;
   aiTemperature: number;
   aiTimeoutMs: number;
   memoryMaxWorkingMessages: number;

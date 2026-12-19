@@ -238,7 +238,7 @@ export async function handleDiscordMessageEvent(
     };
   } catch (err) {
     const errMsg = (err as Error).message || 'Unknown error';
-    const isLlm = /tokenharbor|empty completion|aborted|429|timeout/i.test(errMsg);
+    const isLlm = /tokenharbor|electronhub|empty completion|aborted|429|timeout/i.test(errMsg);
     await appendActivityLog({
       level: 'error',
       source: isLlm ? 'tokenharbor' : 'gateway',

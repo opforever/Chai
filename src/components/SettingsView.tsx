@@ -3,6 +3,7 @@ import {
   Bot,
   Brain,
   Check,
+  Play,
   Radio,
   RotateCcw,
   Save,
@@ -10,13 +11,17 @@ import {
   Swords,
 } from 'lucide-react';
 import { DEFAULT_APP_SETTINGS } from '../core/settings';
-import type { AppSettings } from '../core/types';
+import type { AppSettings, LlmProvider } from '../core/types';
 import { apiFetch } from '../lib/apiClient';
 import type { DiscordGuildOption } from './CharacterWizardModal';
 
 interface EnvDefaults {
   tokenHarborBaseUrl: string;
   tokenHarborModel: string;
+  tokenHarborConfigured?: boolean;
+  electronHubBaseUrl?: string;
+  electronHubModel?: string;
+  electronHubConfigured?: boolean;
   defaultGuildId: string;
   discordTestChannelId: string;
   publicAppUrl: string;
@@ -35,6 +40,10 @@ export function SettingsView({
   const [envDefaults, setEnvDefaults] = useState<EnvDefaults>({
     tokenHarborBaseUrl: 'https://tokenharbor.ai/v1',
     tokenHarborModel: 'deepseek-v4.1-flash:free',
+    tokenHarborConfigured: false,
+    electronHubBaseUrl: 'https://api.electronhub.ai/v1',
+    electronHubModel: 'deepseek-v4.1-flash-uncensored:free',
+    electronHubConfigured: false,
     defaultGuildId: '',
     discordTestChannelId: '',
     publicAppUrl: '',
@@ -43,6 +52,15 @@ export function SettingsView({
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [syncingCmds, setSyncingCmds] = useState(false);
+  const [testingLlm, setTestingLlm] = useState(false);
+  const [llmTestResult, setLlmTestResult] = useState<{
+    ok: boolean;
+    providerLabel?: string;
+    model?: string;
+    reply?: string;
+    latencyMs?: number;
+    error?: string;
+  } | null>(null);
   const [savedBanner, setSavedBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -134,6 +152,34 @@ export function SettingsView({
       setError((err as Error).message);
     } finally {
       setSyncingCmds(false);
+    }
+  };
+
+  const handleTestProvider = async () => {
+    setTestingLlm(true);
+    setLlmTestResult(null);
+    setError(null);
+    try {
+      // Save current form selection first so the test always hits the selected provider
+      const saveRes = await apiFetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(form),
+      });
+      const saveData = await saveRes.json();
+      if (!saveRes.ok) throw new Error(saveData.error || 'Failed to save provider settings.');
+      const next = saveData.settings as AppSettings;
+      setForm(next);
+      if (saveData.envDefaults) setEnvDefaults(saveData.envDefaults as EnvDefaults);
+      onSettingsUpdated?.(next, saveData.envDefaults as EnvDefaults);
+
+      const res = await apiFetch('/api/tokenharbor/test', { method: 'POST' });
+      const data = await res.json();
+      setLlmTestResult(data);
+    } catch (err) {
+      setLlmTestResult({ ok: false, error: (err as Error).message });
+    } finally {
+      setTestingLlm(false);
     }
   };
 
@@ -317,47 +363,177 @@ export function SettingsView({
 
         {/* 2. AI Engine & Generation */}
         <section className="rounded-xl bg-slate-900 border border-slate-800 p-5 space-y-4">
-          <div className="flex items-center gap-2 pb-3 border-b border-slate-800">
-            <Bot className="w-4 h-4 text-indigo-400" />
-            <h3 className="text-sm font-display font-semibold text-slate-100">
-              AI Engine &amp; Generation
-            </h3>
+          <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-800">
+            <div className="flex items-center gap-2">
+              <Bot className="w-4 h-4 text-indigo-400" />
+              <h3 className="text-sm font-display font-semibold text-slate-100">
+                AI Engine &amp; Provider
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={handleTestProvider}
+              disabled={testingLlm || saving}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium text-slate-200 transition-colors"
+            >
+              <Play className="w-3 h-3 text-indigo-400" />
+              {testingLlm ? 'Testing...' : 'Save & Test'}
+            </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="sm:col-span-2">
-              <label
-                htmlFor="set-th-model"
-                className="block text-xs font-medium text-slate-300 mb-1"
-              >
-                Model Override (leave blank for env default)
-              </label>
-              <input
-                id="set-th-model"
-                type="text"
-                value={form.tokenHarborModel}
-                onChange={(e) => updateField('tokenHarborModel', e.target.value)}
-                placeholder={envDefaults.tokenHarborModel || 'deepseek-v4.1-flash:free'}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-              />
+          <div className="space-y-2">
+            <span className="block text-xs font-medium text-slate-300">
+              Active API Provider
+            </span>
+            <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Active API Provider">
+              {(
+                [
+                  {
+                    id: 'tokenharbor' as LlmProvider,
+                    label: 'TokenHarbor',
+                    envKey: 'TOKENHARBOR_API_KEY',
+                    configured: Boolean(envDefaults.tokenHarborConfigured),
+                    defaultModel: envDefaults.tokenHarborModel || 'deepseek-v4.1-flash:free',
+                  },
+                  {
+                    id: 'electronhub' as LlmProvider,
+                    label: 'ElectronHub',
+                    envKey: 'ELECTRONHUB_API_KEY',
+                    configured: Boolean(envDefaults.electronHubConfigured),
+                    defaultModel:
+                      envDefaults.electronHubModel || 'deepseek-v4.1-flash-uncensored:free',
+                  },
+                ] as const
+              ).map((option) => {
+                const selected = form.aiProvider === option.id;
+                return (
+                  <button
+                    key={option.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => {
+                      updateField('aiProvider', option.id);
+                      setLlmTestResult(null);
+                    }}
+                    className={`p-3 rounded-lg border text-left transition-colors ${
+                      selected
+                        ? 'bg-indigo-600/15 border-indigo-500 text-slate-100'
+                        : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold">{option.label}</span>
+                      <span
+                        className={`text-[10px] font-mono ${
+                          option.configured ? 'text-emerald-400' : 'text-amber-400'
+                        }`}
+                      >
+                        {option.configured ? 'Key ready' : 'Missing env'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 mt-1 truncate">
+                      {option.defaultModel}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
+            <p className="text-[11px] text-slate-500">
+              API keys are read server-side from Vercel env (<code className="text-slate-400">TOKENHARBOR_API_KEY</code> or{' '}
+              <code className="text-slate-400">ELECTRONHUB_API_KEY</code>).
+            </p>
+            {llmTestResult && (
+              <p
+                className={`text-xs font-mono px-3 py-2 rounded-lg border ${
+                  llmTestResult.ok
+                    ? 'bg-emerald-950/40 border-emerald-800/60 text-emerald-300'
+                    : 'bg-amber-950/40 border-amber-800/60 text-amber-300'
+                }`}
+              >
+                {llmTestResult.ok
+                  ? `${llmTestResult.providerLabel || 'OK'} · ${llmTestResult.model || ''} (${llmTestResult.latencyMs}ms): "${llmTestResult.reply}"`
+                  : llmTestResult.error}
+              </p>
+            )}
+          </div>
 
-            <div className="sm:col-span-2">
-              <label
-                htmlFor="set-th-baseurl"
-                className="block text-xs font-medium text-slate-300 mb-1"
-              >
-                TokenHarbor Base URL Override
-              </label>
-              <input
-                id="set-th-baseurl"
-                type="url"
-                value={form.tokenHarborBaseUrl}
-                onChange={(e) => updateField('tokenHarborBaseUrl', e.target.value)}
-                placeholder={envDefaults.tokenHarborBaseUrl || 'https://tokenharbor.ai/v1'}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
-              />
-            </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-800">
+            {form.aiProvider === 'electronhub' ? (
+              <>
+                <div className="sm:col-span-2">
+                  <label
+                    htmlFor="set-eh-model"
+                    className="block text-xs font-medium text-slate-300 mb-1"
+                  >
+                    ElectronHub Model Override (leave blank for default)
+                  </label>
+                  <input
+                    id="set-eh-model"
+                    type="text"
+                    value={form.electronHubModel}
+                    onChange={(e) => updateField('electronHubModel', e.target.value)}
+                    placeholder={
+                      envDefaults.electronHubModel || 'deepseek-v4.1-flash-uncensored:free'
+                    }
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label
+                    htmlFor="set-eh-baseurl"
+                    className="block text-xs font-medium text-slate-300 mb-1"
+                  >
+                    ElectronHub Base URL Override
+                  </label>
+                  <input
+                    id="set-eh-baseurl"
+                    type="url"
+                    value={form.electronHubBaseUrl}
+                    onChange={(e) => updateField('electronHubBaseUrl', e.target.value)}
+                    placeholder={envDefaults.electronHubBaseUrl || 'https://api.electronhub.ai/v1'}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="sm:col-span-2">
+                  <label
+                    htmlFor="set-th-model"
+                    className="block text-xs font-medium text-slate-300 mb-1"
+                  >
+                    TokenHarbor Model Override (leave blank for env default)
+                  </label>
+                  <input
+                    id="set-th-model"
+                    type="text"
+                    value={form.tokenHarborModel}
+                    onChange={(e) => updateField('tokenHarborModel', e.target.value)}
+                    placeholder={envDefaults.tokenHarborModel || 'deepseek-v4.1-flash:free'}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label
+                    htmlFor="set-th-baseurl"
+                    className="block text-xs font-medium text-slate-300 mb-1"
+                  >
+                    TokenHarbor Base URL Override
+                  </label>
+                  <input
+                    id="set-th-baseurl"
+                    type="url"
+                    value={form.tokenHarborBaseUrl}
+                    onChange={(e) => updateField('tokenHarborBaseUrl', e.target.value)}
+                    placeholder={envDefaults.tokenHarborBaseUrl || 'https://tokenharbor.ai/v1'}
+                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              </>
+            )}
 
             <div>
               <label

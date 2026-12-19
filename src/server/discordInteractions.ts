@@ -609,7 +609,7 @@ async function runCharacterReplyInteraction(params: {
         const msg = (err as Error).message || 'Unknown error';
         await appendActivityLog({
           level: 'error',
-          source: /tokenharbor|empty completion|aborted|429|timeout/i.test(msg)
+          source: /tokenharbor|electronhub|empty completion|aborted|429|timeout/i.test(msg)
             ? 'tokenharbor'
             : 'interaction',
           title: `Slash/Modal reply failed (${char.name})`,
@@ -947,7 +947,7 @@ async function deliverDiscordDebateChunk(params: {
     await deleteDebateCheckpoint(debateId).catch(() => {});
     await appendActivityLog({
       level: 'error',
-      source: /tokenharbor|empty completion|aborted|429|timeout/i.test(msg)
+      source: /tokenharbor|electronhub|empty completion|aborted|429|timeout/i.test(msg)
         ? 'tokenharbor'
         : 'interaction',
       title: `Debate failed (${charA.name} vs ${charB.name})`,

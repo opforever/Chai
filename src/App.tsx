@@ -50,6 +50,9 @@ export default function App() {
   const [defaultGuildId, setDefaultGuildId] = useState<string | null>(null);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
   const [envDefaultModel, setEnvDefaultModel] = useState<string>('deepseek-v4.1-flash:free');
+  const [envDefaultElectronModel, setEnvDefaultElectronModel] = useState<string>(
+    'deepseek-v4.1-flash-uncensored:free'
+  );
   const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
@@ -109,6 +112,9 @@ export default function App() {
       if (data.settings) setAppSettings(data.settings as AppSettings);
       if (data.envDefaults?.tokenHarborModel) {
         setEnvDefaultModel(String(data.envDefaults.tokenHarborModel));
+      }
+      if (data.envDefaults?.electronHubModel) {
+        setEnvDefaultElectronModel(String(data.envDefaults.electronHubModel));
       }
     } catch {
       // Non-fatal
@@ -299,9 +305,15 @@ export default function App() {
 
         <div className="p-4 border-t border-slate-800 space-y-3">
           <div className="text-xs text-slate-400 space-y-1">
-            <div className="font-medium text-slate-300">Active Engine</div>
+            <div className="font-medium text-slate-300">
+              {appSettings?.aiProvider === 'electronhub'
+                ? 'Active Engine · ElectronHub'
+                : 'Active Engine · TokenHarbor'}
+            </div>
             <div className="font-mono text-[11px] text-slate-500 truncate">
-              {appSettings?.tokenHarborModel || envDefaultModel}
+              {appSettings?.aiProvider === 'electronhub'
+                ? appSettings.electronHubModel || envDefaultElectronModel
+                : appSettings?.tokenHarborModel || envDefaultModel}
             </div>
           </div>
           <button
@@ -409,6 +421,9 @@ export default function App() {
                 setAppSettings(next);
                 if (next.defaultGuildId) setDefaultGuildId(next.defaultGuildId);
                 if (envDefs?.tokenHarborModel) setEnvDefaultModel(envDefs.tokenHarborModel);
+                if (envDefs?.electronHubModel) {
+                  setEnvDefaultElectronModel(envDefs.electronHubModel);
+                }
               }}
             />
           )}

@@ -1828,5 +1828,120 @@ test('Discord message event passes complete 30KB+ risha_persona.json backstory a
   }
 });
 
+test('Settings API switches live between TokenHarbor and ElectronHub using deepseek-v4.1-flash-uncensored:free', async () => {
+  const http = await import('node:http');
+  const { createApiApp } = await import('./app');
+  const { issueSessionToken } = await import('./auth');
+  const { resetAppSettings } = await import('./db');
+
+  const origFetch = globalThis.fetch;
+  const origThKey = process.env.TOKENHARBOR_API_KEY;
+  const origEhKey = process.env.ELECTRONHUB_API_KEY;
+  process.env.TOKENHARBOR_API_KEY = 'test-th-key-switch';
+  process.env.ELECTRONHUB_API_KEY = 'test-eh-key-switch';
+
+  const calls: Array<{ url: string; auth: string; model: string }> = [];
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url = String(input);
+    if (url.includes('/chat/completions')) {
+      const headers = (init?.headers || {}) as Record<string, string>;
+      const body = JSON.parse(String(init?.body || '{}')) as { model?: string };
+      calls.push({
+        url,
+        auth: headers.Authorization || '',
+        model: body.model || '',
+      });
+      return new Response(
+        JSON.stringify({
+          model: body.model || 'unknown',
+          choices: [{ message: { content: 'Harbor Online' } }],
+          usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const { token } = issueSessionToken();
+
+  try {
+    // Switch to ElectronHub
+    const saveRes = await origFetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ aiProvider: 'electronhub' }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveJson = (await saveRes.json()) as {
+      settings: { aiProvider: string };
+      envDefaults: { electronHubConfigured: boolean; electronHubModel: string };
+    };
+    assert.equal(saveJson.settings.aiProvider, 'electronhub');
+    assert.equal(saveJson.envDefaults.electronHubConfigured, true);
+    assert.equal(saveJson.envDefaults.electronHubModel, 'deepseek-v4.1-flash-uncensored:free');
+
+    // Health reflects ElectronHub
+    const healthRes = await origFetch(`${baseUrl}/api/health`);
+    const healthJson = (await healthRes.json()) as {
+      tokenHarbor: { provider: string; providerLabel: string; model: string; configured: boolean };
+    };
+    assert.equal(healthJson.tokenHarbor.provider, 'electronhub');
+    assert.equal(healthJson.tokenHarbor.providerLabel, 'ElectronHub');
+    assert.equal(healthJson.tokenHarbor.model, 'deepseek-v4.1-flash-uncensored:free');
+    assert.equal(healthJson.tokenHarbor.configured, true);
+
+    // Test endpoint hits api.electronhub.ai with ELECTRONHUB_API_KEY
+    const testEhRes = await origFetch(`${baseUrl}/api/tokenharbor/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(testEhRes.status, 200);
+    const testEhJson = (await testEhRes.json()) as { ok: boolean; provider: string };
+    assert.equal(testEhJson.ok, true);
+    assert.equal(testEhJson.provider, 'electronhub');
+
+    assert.equal(calls[0].url, 'https://api.electronhub.ai/v1/chat/completions');
+    assert.equal(calls[0].auth, 'Bearer test-eh-key-switch');
+    assert.equal(calls[0].model, 'deepseek-v4.1-flash-uncensored:free');
+
+    // Switch back to TokenHarbor
+    await origFetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ aiProvider: 'tokenharbor' }),
+    });
+    const testThRes = await origFetch(`${baseUrl}/api/tokenharbor/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(testThRes.status, 200);
+    assert.equal(calls[1].url, 'https://tokenharbor.ai/v1/chat/completions');
+    assert.equal(calls[1].auth, 'Bearer test-th-key-switch');
+  } finally {
+    await resetAppSettings();
+    server.close();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origThKey === undefined) delete process.env.TOKENHARBOR_API_KEY;
+    else process.env.TOKENHARBOR_API_KEY = origThKey;
+    if (origEhKey === undefined) delete process.env.ELECTRONHUB_API_KEY;
+    else process.env.ELECTRONHUB_API_KEY = origEhKey;
+  }
+});
+
 
 

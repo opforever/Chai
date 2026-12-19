@@ -76,6 +76,7 @@ import {
 } from './memoryService.js';
 import {
   getEffectiveTokenHarborConfig,
+  getElectronHubConfig,
   getTokenHarborConfig,
   testTokenHarborConnection,
 } from './tokenHarbor.js';
@@ -128,9 +129,14 @@ async function resolveDefaultDiscordGuildId(botToken: string | undefined): Promi
 
 function getNonSecretEnvDefaults() {
   const thEnv = getTokenHarborConfig();
+  const ehEnv = getElectronHubConfig();
   return {
     tokenHarborBaseUrl: thEnv.baseUrl,
     tokenHarborModel: thEnv.model,
+    tokenHarborConfigured: Boolean(thEnv.apiKey),
+    electronHubBaseUrl: ehEnv.baseUrl,
+    electronHubModel: ehEnv.model,
+    electronHubConfigured: Boolean(ehEnv.apiKey),
     defaultGuildId: (process.env.DISCORD_GUILD_ID || '').trim(),
     discordTestChannelId: (process.env.channelid_to_test_in || '').trim(),
     publicAppUrl: (process.env.APP_URL || '').trim().replace(/\/+$/, ''),
@@ -171,10 +177,17 @@ export function createApiApp() {
       databaseError: db.error ?? null,
       tokenHarbor: {
         configured: Boolean(th.apiKey),
+        provider: th.provider,
+        providerLabel: th.providerLabel,
+        apiKeyEnvName: th.apiKeyEnvName,
         baseUrl: th.baseUrl,
         model: th.model,
         temperature: th.temperature,
         timeoutMs: th.timeoutMs,
+        providers: {
+          tokenharbor: { configured: Boolean(getTokenHarborConfig().apiKey) },
+          electronhub: { configured: Boolean(getElectronHubConfig().apiKey) },
+        },
       },
       discord: {
         applicationIdConfigured: Boolean(process.env.DISCORD_APPLICATION_ID),
@@ -708,7 +721,7 @@ export function createApiApp() {
       res.json(result);
     } catch (err) {
       const msg = (err as Error).message;
-      const status = /TOKENHARBOR_API_KEY/i.test(msg) ? 503 : 500;
+      const status = /TOKENHARBOR_API_KEY|ELECTRONHUB_API_KEY/i.test(msg) ? 503 : 500;
       res.status(status).json({ error: msg });
     }
   });
@@ -785,7 +798,7 @@ export function createApiApp() {
       });
     } catch (err) {
       const msg = (err as Error).message;
-      const status = /TOKENHARBOR_API_KEY/i.test(msg) ? 503 : 500;
+      const status = /TOKENHARBOR_API_KEY|ELECTRONHUB_API_KEY/i.test(msg) ? 503 : 500;
       res.status(status).json({ error: msg });
     }
   });
@@ -921,7 +934,7 @@ export function createApiApp() {
       res.json(result);
     } catch (err) {
       const msg = (err as Error).message;
-      const status = /TOKENHARBOR_API_KEY/i.test(msg)
+      const status = /TOKENHARBOR_API_KEY|ELECTRONHUB_API_KEY/i.test(msg)
         ? 503
         : /not found|different|least 3/i.test(msg)
           ? 400
@@ -1050,7 +1063,7 @@ export function createApiApp() {
       res.json({ turn, debateId, halted: false });
     } catch (err) {
       const msg = (err as Error).message;
-      const status = /TOKENHARBOR_API_KEY/i.test(msg) ? 503 : 500;
+      const status = /TOKENHARBOR_API_KEY|ELECTRONHUB_API_KEY/i.test(msg) ? 503 : 500;
       res.status(status).json({ error: msg });
     }
   });

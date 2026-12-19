@@ -2,6 +2,7 @@ import type {
   AnswerLength,
   ChatCompletionMessage,
   FactCategory,
+  LlmProvider,
   MemoryMessage,
 } from '../core/types.js';
 import { ANSWER_LENGTH_TOKEN_CAPS } from '../core/characterPrompt.js';
@@ -15,10 +16,21 @@ import { getAppSettings } from './db.js';
 const DEFAULT_BASE_URL = 'https://tokenharbor.ai/v1';
 const DEFAULT_MODEL = 'deepseek-v4.1-flash:free';
 
+const DEFAULT_ELECTRONHUB_BASE_URL = 'https://api.electronhub.ai/v1';
+const DEFAULT_ELECTRONHUB_MODEL = 'deepseek-v4.1-flash-uncensored:free';
+
 export interface TokenHarborConfig {
   apiKey: string;
   baseUrl: string;
   model: string;
+}
+
+export interface EffectiveLlmConfig extends TokenHarborConfig {
+  provider: LlmProvider;
+  providerLabel: string;
+  apiKeyEnvName: 'TOKENHARBOR_API_KEY' | 'ELECTRONHUB_API_KEY';
+  temperature: number;
+  timeoutMs: number;
 }
 
 export function getTokenHarborConfig(): TokenHarborConfig {
@@ -29,15 +41,41 @@ export function getTokenHarborConfig(): TokenHarborConfig {
   };
 }
 
-export async function getEffectiveTokenHarborConfig(): Promise<
-  TokenHarborConfig & { temperature: number; timeoutMs: number }
-> {
-  const envCfg = getTokenHarborConfig();
-  const settings = await getAppSettings();
+export function getElectronHubConfig(): TokenHarborConfig {
   return {
-    apiKey: envCfg.apiKey,
-    baseUrl: (settings.tokenHarborBaseUrl || envCfg.baseUrl).replace(/\/+$/, ''),
-    model: settings.tokenHarborModel || envCfg.model,
+    apiKey: (process.env.ELECTRONHUB_API_KEY || '').trim(),
+    baseUrl: (process.env.ELECTRONHUB_BASE_URL || DEFAULT_ELECTRONHUB_BASE_URL).replace(/\/+$/, ''),
+    model: (process.env.ELECTRONHUB_MODEL || DEFAULT_ELECTRONHUB_MODEL).trim(),
+  };
+}
+
+export async function getEffectiveTokenHarborConfig(): Promise<EffectiveLlmConfig> {
+  const settings = await getAppSettings();
+  const provider: LlmProvider =
+    settings.aiProvider === 'electronhub' ? 'electronhub' : 'tokenharbor';
+
+  if (provider === 'electronhub') {
+    const ehEnv = getElectronHubConfig();
+    return {
+      provider: 'electronhub',
+      providerLabel: 'ElectronHub',
+      apiKeyEnvName: 'ELECTRONHUB_API_KEY',
+      apiKey: ehEnv.apiKey,
+      baseUrl: (settings.electronHubBaseUrl || ehEnv.baseUrl).replace(/\/+$/, ''),
+      model: settings.electronHubModel || ehEnv.model,
+      temperature: settings.aiTemperature,
+      timeoutMs: settings.aiTimeoutMs,
+    };
+  }
+
+  const thEnv = getTokenHarborConfig();
+  return {
+    provider: 'tokenharbor',
+    providerLabel: 'TokenHarbor',
+    apiKeyEnvName: 'TOKENHARBOR_API_KEY',
+    apiKey: thEnv.apiKey,
+    baseUrl: (settings.tokenHarborBaseUrl || thEnv.baseUrl).replace(/\/+$/, ''),
+    model: settings.tokenHarborModel || thEnv.model,
     temperature: settings.aiTemperature,
     timeoutMs: settings.aiTimeoutMs,
   };
@@ -63,7 +101,7 @@ export async function callTokenHarborChat(params: {
   const cfg = await getEffectiveTokenHarborConfig();
   if (!cfg.apiKey) {
     throw new Error(
-      'TOKENHARBOR_API_KEY is not configured. Add it to your server environment variables.'
+      `${cfg.apiKeyEnvName} is not configured for ${cfg.providerLabel}. Add it to your server environment variables.`
     );
   }
 
@@ -94,7 +132,7 @@ export async function callTokenHarborChat(params: {
       if (response.status === 429 || response.status >= 500) {
         const errBody = await response.text();
         lastError = new Error(
-          `TokenHarbor HTTP ${response.status}: ${errBody.slice(0, 180)}`
+          `${cfg.providerLabel} HTTP ${response.status}: ${errBody.slice(0, 180)}`
         );
         if (attempt < maxRetries) {
           await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
@@ -106,7 +144,7 @@ export async function callTokenHarborChat(params: {
       if (!response.ok) {
         const errBody = await response.text();
         throw new Error(
-          `TokenHarbor API error (${response.status}): ${errBody.slice(0, 240)}`
+          `${cfg.providerLabel} API error (${response.status}): ${errBody.slice(0, 240)}`
         );
       }
 
@@ -122,7 +160,7 @@ export async function callTokenHarborChat(params: {
 
       const content = data.choices?.[0]?.message?.content?.trim();
       if (!content) {
-        throw new Error('TokenHarbor returned an empty completion.');
+        throw new Error(`${cfg.providerLabel} returned an empty completion.`);
       }
 
       return {
@@ -147,7 +185,7 @@ export async function callTokenHarborChat(params: {
     }
   }
 
-  throw lastError ?? new Error('TokenHarbor request failed.');
+  throw lastError ?? new Error(`${cfg.providerLabel} request failed.`);
 }
 
 export async function generateCharacterReply(
@@ -179,7 +217,7 @@ export async function consolidateMemoryWithLLM(params: {
     return clampTextToTokens(params.existingSummary, cap);
   }
 
-  const cfg = getTokenHarborConfig();
+  const cfg = await getEffectiveTokenHarborConfig();
   if (!cfg.apiKey) {
     return compactSummaryFallback(params.existingSummary, params.evictedMessages, cap);
   }
@@ -234,7 +272,7 @@ export async function extractDurableFactsWithLLM(params: {
   authorName: string;
   characterName: string;
 }): Promise<Array<{ fact_text: string; category: FactCategory; importance: number }>> {
-  const cfg = getTokenHarborConfig();
+  const cfg = await getEffectiveTokenHarborConfig();
   if (!cfg.apiKey) return [];
 
   // Skip trivial greetings like "hi", "ok", "lol" to save tokens
@@ -290,6 +328,8 @@ export async function extractDurableFactsWithLLM(params: {
 
 export async function testTokenHarborConnection(): Promise<{
   ok: boolean;
+  provider: LlmProvider;
+  providerLabel: string;
   model: string;
   baseUrl: string;
   reply?: string;
@@ -300,9 +340,11 @@ export async function testTokenHarborConnection(): Promise<{
   if (!cfg.apiKey) {
     return {
       ok: false,
+      provider: cfg.provider,
+      providerLabel: cfg.providerLabel,
       model: cfg.model,
       baseUrl: cfg.baseUrl,
-      error: 'TOKENHARBOR_API_KEY is not set in server environment variables.',
+      error: `${cfg.apiKeyEnvName} is not set in server environment variables.`,
     };
   }
 
@@ -315,6 +357,8 @@ export async function testTokenHarborConnection(): Promise<{
     });
     return {
       ok: true,
+      provider: cfg.provider,
+      providerLabel: cfg.providerLabel,
       model: res.model,
       baseUrl: cfg.baseUrl,
       reply: res.content,
@@ -323,6 +367,8 @@ export async function testTokenHarborConnection(): Promise<{
   } catch (err) {
     return {
       ok: false,
+      provider: cfg.provider,
+      providerLabel: cfg.providerLabel,
       model: cfg.model,
       baseUrl: cfg.baseUrl,
       error: (err as Error).message,
