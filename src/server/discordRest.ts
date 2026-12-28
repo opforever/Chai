@@ -548,30 +548,46 @@ export async function ensureChannelWebhook(params: {
   }
 }
 
-export async function sendCharacterWebhookMessage(params: {
+export async function sendDiscordWebhookMessage(params: {
   channelId: string;
   guildId: string | null;
-  characterId: string;
   username: string;
   avatarUrl: string | null;
-  avatarVersion?: string | null;
   content: string;
-  components?: unknown[];
   botToken: string;
-}): Promise<{ messageId: string } | null> {
+  components?: unknown[];
+  characterId?: string | null;
+  avatarVersion?: string | null;
+  recordForReplies?: boolean;
+}): Promise<{ ok: true; messageId: string } | { ok: false; error: string }> {
+  const cleanName = params.username.trim().slice(0, 80);
+  const cleanContent = params.content.slice(0, 2000);
+  if (!cleanName) {
+    return { ok: false, error: 'Display name cannot be empty.' };
+  }
+  if (!cleanContent.trim()) {
+    return { ok: false, error: 'Message content cannot be empty.' };
+  }
+
   const payload: Record<string, unknown> = {
-    username: params.username.slice(0, 80),
-    content: params.content.slice(0, 2000),
+    username: cleanName,
+    content: cleanContent,
     allowed_mentions: { parse: ['users', 'roles'] },
   };
-  const resolvedAvatar = resolveDiscordAvatarUrl(
-    params.characterId,
-    params.avatarUrl,
-    params.avatarVersion
-  );
-  if (resolvedAvatar) {
-    payload.avatar_url = resolvedAvatar;
+
+  if (params.characterId) {
+    const resolvedAvatar = resolveDiscordAvatarUrl(
+      params.characterId,
+      params.avatarUrl,
+      params.avatarVersion
+    );
+    if (resolvedAvatar) {
+      payload.avatar_url = resolvedAvatar;
+    }
+  } else if (params.avatarUrl && /^https?:\/\//i.test(params.avatarUrl.trim())) {
+    payload.avatar_url = params.avatarUrl.trim();
   }
+
   if (params.components && params.components.length > 0) {
     payload.components = params.components;
   }
@@ -595,25 +611,42 @@ export async function sendCharacterWebhookMessage(params: {
       return postWebhook(webhookId, webhookToken, attempt + 1);
     }
     if (!res.ok) {
-      const err = new Error(`Webhook send failed (${res.status})`) as Error & { status?: number };
+      const errText = await res.text().catch(() => '');
+      let detail = `Webhook send failed (${res.status})`;
+      try {
+        const parsed = JSON.parse(errText) as { message?: string };
+        if (parsed.message) detail = `Discord error (${res.status}): ${parsed.message}`;
+      } catch {
+        if (errText.trim()) detail = `${detail}: ${errText.slice(0, 160)}`;
+      }
+      const err = new Error(detail) as Error & { status?: number };
       err.status = res.status;
       throw err;
     }
     return (await res.json()) as { id: string };
   };
 
+  const shouldLinkCharacter = Boolean(params.recordForReplies && params.characterId);
   const hook = await ensureChannelWebhook({
     channelId: params.channelId,
     guildId: params.guildId,
     botToken: params.botToken,
-    activeCharacterId: params.characterId,
+    activeCharacterId: shouldLinkCharacter ? params.characterId : undefined,
   });
-  if (!hook) return null;
+  if (!hook) {
+    return {
+      ok: false,
+      error:
+        'Could not create or access a Discord webhook in that channel. Verify the bot has Manage Webhooks permission.',
+    };
+  }
 
   try {
     const msg = await postWebhook(hook.webhookId, hook.webhookToken);
-    await recordWebhookMessage(msg.id, params.channelId, params.characterId);
-    return { messageId: msg.id };
+    if (shouldLinkCharacter && params.characterId) {
+      await recordWebhookMessage(msg.id, params.channelId, params.characterId);
+    }
+    return { ok: true, messageId: msg.id };
   } catch (err) {
     const status = (err as { status?: number }).status;
     if (status === 404 || status === 401) {
@@ -622,21 +655,47 @@ export async function sendCharacterWebhookMessage(params: {
         channelId: params.channelId,
         guildId: params.guildId,
         botToken: params.botToken,
-        activeCharacterId: params.characterId,
+        activeCharacterId: shouldLinkCharacter ? params.characterId : undefined,
         forceRefresh: true,
       });
       if (refreshed) {
         try {
           const msg = await postWebhook(refreshed.webhookId, refreshed.webhookToken);
-          await recordWebhookMessage(msg.id, params.channelId, params.characterId);
-          return { messageId: msg.id };
-        } catch {
-          return null;
+          if (shouldLinkCharacter && params.characterId) {
+            await recordWebhookMessage(msg.id, params.channelId, params.characterId);
+          }
+          return { ok: true, messageId: msg.id };
+        } catch (retryErr) {
+          return {
+            ok: false,
+            error: (retryErr as Error).message || 'Discord rejected the webhook message.',
+          };
         }
       }
     }
-    return null;
+    return {
+      ok: false,
+      error: (err as Error).message || 'Discord rejected the webhook message.',
+    };
   }
+}
+
+export async function sendCharacterWebhookMessage(params: {
+  channelId: string;
+  guildId: string | null;
+  characterId: string;
+  username: string;
+  avatarUrl: string | null;
+  avatarVersion?: string | null;
+  content: string;
+  components?: unknown[];
+  botToken: string;
+}): Promise<{ messageId: string } | null> {
+  const result = await sendDiscordWebhookMessage({
+    ...params,
+    recordForReplies: true,
+  });
+  return result.ok ? { messageId: result.messageId } : null;
 }
 
 export async function triggerChannelTyping(

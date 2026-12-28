@@ -1943,5 +1943,163 @@ test('Settings API switches live between TokenHarbor and ElectronHub using deeps
   }
 });
 
+test('POST /api/discord/send-message sends custom name/avatar and saved character messages to Discord channels', async () => {
+  const http = await import('node:http');
+  const { createApiApp } = await import('./app');
+  const { issueSessionToken } = await import('./auth');
+  const { createCharacter, deleteCharacter, getWebhookMessageCharacter } = await import('./db');
+
+  const origFetch = globalThis.fetch;
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  const origAppUrl = process.env.APP_URL;
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token-sender';
+  process.env.APP_URL = 'https://chai-eight-psi.vercel.app';
+
+  const webhookPayloads: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let msgSeq = 0;
+
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url = String(input);
+    if (url.includes('/channels/1507434278290587809/webhooks') && (!init?.method || init.method === 'GET')) {
+      return new Response(
+        JSON.stringify([{ id: 'wh-send-1', token: 'tok-send-1', name: 'HarborCord Personas' }]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('/webhooks/wh-send-1/tok-send-1')) {
+      msgSeq += 1;
+      const body = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+      webhookPayloads.push({ url, body });
+      return new Response(JSON.stringify({ id: `sent-msg-${msgSeq}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  const savedChar = await createCharacter({
+    creator_user_id: 'admin-sender-test',
+    creator_username: 'husSON',
+    guild_id: '140000000000000001',
+    name: 'SenderPersona',
+    avatar_url: 'data:image/png;base64,iVBORw0KGgo=',
+    personality_traits: ['calm'],
+    gender: 'Female',
+    appearance: 'Silver cloak',
+    backstory: 'Test character for web sender.',
+    answer_length: 'short',
+    nsfw_enabled: false,
+  });
+
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const { token } = issueSessionToken();
+
+  try {
+    // 1. Requires auth
+    const unauthRes = await origFetch(`${baseUrl}/api/discord/send-message`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        channelId: '1507434278290587809',
+        username: 'Ghost',
+        content: 'hello',
+      }),
+    });
+    assert.equal(unauthRes.status, 401);
+
+    // 2. Rejects localhost/private avatar URLs
+    const badAvatarRes = await origFetch(`${baseUrl}/api/discord/send-message`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        channelId: '1507434278290587809',
+        username: 'Announcer',
+        avatarUrl: 'http://127.0.0.1:8080/internal.png',
+        content: 'hello',
+      }),
+    });
+    assert.equal(badAvatarRes.status, 400);
+
+    // 3. Sends custom name + custom HTTPS avatar without linking to any AI character
+    const customRes = await origFetch(`${baseUrl}/api/discord/send-message`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        guildId: '140000000000000001',
+        channelId: '1507434278290587809',
+        username: 'System Herald',
+        avatarUrl: 'https://cdn.example.com/herald.png',
+        content: 'Server maintenance complete!',
+        linkToCharacter: false,
+      }),
+    });
+    assert.equal(customRes.status, 200);
+    const customJson = (await customRes.json()) as { ok: boolean; messageId: string };
+    assert.equal(customJson.ok, true);
+    assert.equal(customJson.messageId, 'sent-msg-1');
+    assert.equal(webhookPayloads[0].body.username, 'System Herald');
+    assert.equal(webhookPayloads[0].body.avatar_url, 'https://cdn.example.com/herald.png');
+    assert.equal(webhookPayloads[0].body.content, 'Server maintenance complete!');
+    const notLinked = await getWebhookMessageCharacter('sent-msg-1');
+    assert.equal(notLinked, null);
+
+    // 4. Sends as saved character with reply-linking + proxied avatar URL
+    const charRes = await origFetch(`${baseUrl}/api/discord/send-message`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        guildId: '140000000000000001',
+        channelId: '1507434278290587809',
+        characterId: savedChar.id,
+        username: 'Custom Alias',
+        useCharacterAvatar: true,
+        linkToCharacter: true,
+        content: 'Hey chat, what did I miss?',
+      }),
+    });
+    assert.equal(charRes.status, 200);
+    const charJson = (await charRes.json()) as {
+      ok: boolean;
+      messageId: string;
+      linkedCharacterId: string;
+    };
+    assert.equal(charJson.ok, true);
+    assert.equal(charJson.linkedCharacterId, savedChar.id);
+    assert.equal(webhookPayloads[1].body.username, 'Custom Alias');
+    assert.match(
+      String(webhookPayloads[1].body.avatar_url),
+      new RegExp(`/api/characters/${savedChar.id}/avatar`)
+    );
+    const linkedCharId = await getWebhookMessageCharacter('sent-msg-2');
+    assert.equal(linkedCharId, savedChar.id);
+  } finally {
+    await deleteCharacter(savedChar.id);
+    server.close();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    if (origAppUrl === undefined) delete process.env.APP_URL;
+    else process.env.APP_URL = origAppUrl;
+  }
+});
+
+
 
 

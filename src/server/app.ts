@@ -60,6 +60,7 @@ import {
   registerSlashCommands,
   sendChannelReplyMessage,
   sendCharacterWebhookMessage,
+  sendDiscordWebhookMessage,
 } from './discordRest.js';
 import {
   clampDebateRounds,
@@ -115,6 +116,54 @@ function safeAvatarUrl(raw: unknown): string | null {
     return trimmed.length <= 1_200_000 ? trimmed : null;
   }
   return null;
+}
+
+function isBlockedPrivateHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [, a, b] = ipv4Match.map(Number);
+    if (
+      a === 10 ||
+      a === 127 ||
+      a === 0 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function validatePublicAvatarHttpUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (trimmed.length > 1024) {
+    return { ok: false, error: 'Avatar URL must be 1024 characters or fewer.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Avatar URL must be a valid https:// or http:// image link.' };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return { ok: false, error: 'Avatar URL must start with https:// or http://.' };
+  }
+  if (isBlockedPrivateHost(parsed.hostname)) {
+    return { ok: false, error: 'Avatar URL cannot point to a private or localhost address.' };
+  }
+  return { ok: true, url: parsed.toString() };
 }
 
 async function resolveDefaultDiscordGuildId(botToken: string | undefined): Promise<string | null> {
@@ -368,6 +417,141 @@ export function createApiApp() {
     }
     const channels = await listGuildTextChannels(requestedGuild, botToken);
     res.json({ configured: true, guildId: requestedGuild, channels });
+  });
+
+  app.post('/api/discord/send-message', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const botToken = (process.env.DISCORD_BOT_TOKEN || '').trim();
+      if (!botToken) {
+        res.status(503).json({
+          error: 'DISCORD_BOT_TOKEN is not configured on the server.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const channelId = typeof body.channelId === 'string' ? body.channelId.trim() : '';
+      if (!/^\d{15,25}$/.test(channelId)) {
+        res.status(400).json({ error: 'Select a valid Discord channel.' });
+        return;
+      }
+
+      const rawGuildId = typeof body.guildId === 'string' ? body.guildId.trim() : '';
+      if (rawGuildId && !/^\d{15,25}$/.test(rawGuildId)) {
+        res.status(400).json({ error: 'Invalid Discord server ID.' });
+        return;
+      }
+      const guildId = rawGuildId || (await resolveDefaultDiscordGuildId(botToken));
+
+      const rawContent = typeof body.content === 'string' ? body.content : '';
+      if (!rawContent.trim()) {
+        res.status(400).json({ error: 'Message content cannot be empty.' });
+        return;
+      }
+      if (rawContent.length > 2000) {
+        res.status(400).json({
+          error: 'Discord messages cannot exceed 2,000 characters.',
+        });
+        return;
+      }
+
+      const characterId =
+        typeof body.characterId === 'string' && body.characterId.trim()
+          ? body.characterId.trim()
+          : null;
+      const character = characterId ? await getCharacter(characterId) : null;
+      if (characterId && !character) {
+        res.status(404).json({ error: 'Selected character was not found.' });
+        return;
+      }
+
+      const requestedUsername =
+        typeof body.username === 'string' ? body.username.trim().slice(0, 80) : '';
+      const username = requestedUsername || (character ? character.name.slice(0, 80) : '');
+      if (!username) {
+        res.status(400).json({ error: 'Enter a display name for the bot message.' });
+        return;
+      }
+
+      const rawAvatar =
+        typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : '';
+
+      let effectiveAvatarUrl: string | null = null;
+      let avatarCharId: string | null = null;
+      let avatarVersion: string | null = null;
+
+      if (!rawAvatar) {
+        if (character && body.useCharacterAvatar !== false) {
+          effectiveAvatarUrl = character.avatar_url;
+          avatarCharId = character.id;
+          avatarVersion = character.updated_at;
+        }
+      } else if (character && rawAvatar === (character.avatar_url || '').trim()) {
+        effectiveAvatarUrl = character.avatar_url;
+        avatarCharId = character.id;
+        avatarVersion = character.updated_at;
+      } else if (/^data:image\//i.test(rawAvatar)) {
+        res.status(400).json({
+          error:
+            'Custom one-off avatars must use a public https:// image URL (or pick a saved character with an uploaded avatar).',
+        });
+        return;
+      } else {
+        const checked = validatePublicAvatarHttpUrl(rawAvatar);
+        if (!checked.ok) {
+          res.status(400).json({ error: checked.error });
+          return;
+        }
+        effectiveAvatarUrl = checked.url;
+      }
+
+      const linkToCharacter = Boolean(body.linkToCharacter && character);
+
+      const sent = await sendDiscordWebhookMessage({
+        channelId,
+        guildId,
+        username,
+        avatarUrl: effectiveAvatarUrl,
+        avatarVersion,
+        characterId: linkToCharacter ? character!.id : avatarCharId,
+        content: rawContent,
+        botToken,
+        recordForReplies: linkToCharacter,
+      });
+
+      if (!sent.ok) {
+        await appendActivityLog({
+          level: 'warn',
+          source: 'webhook',
+          title: `Web message failed (${username})`,
+          detail: sent.error,
+          channel_id: channelId,
+          character_name: username,
+        });
+        res.status(502).json({ error: sent.error });
+        return;
+      }
+
+      await appendActivityLog({
+        level: 'info',
+        source: 'webhook',
+        title: `Web message sent as ${username}`,
+        detail: rawContent.trim().slice(0, 180),
+        channel_id: channelId,
+        character_name: username,
+      });
+
+      res.json({
+        ok: true,
+        messageId: sent.messageId,
+        channelId,
+        guildId,
+        username,
+        linkedCharacterId: linkToCharacter ? character!.id : null,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
   });
 
   // Characters CRUD (protected)

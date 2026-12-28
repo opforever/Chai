@@ -6,6 +6,7 @@ import {
   Menu,
   MessageSquare,
   Plus,
+  Send,
   Server,
   Settings,
   Swords,
@@ -22,12 +23,20 @@ import {
 } from './components/CharacterWizardModal';
 import { DebateView } from './components/DebateView';
 import { DeployIntegrationsView } from './components/DeployIntegrationsView';
+import { DiscordSenderView } from './components/DiscordSenderView';
 import { LogsGatewayView } from './components/LogsGatewayView';
 import { SettingsView } from './components/SettingsView';
 import { SimulatorMemoryView } from './components/SimulatorMemoryView';
 import { apiFetch, setAuthToken, setOnUnauthorized } from './lib/apiClient';
 
-type ActiveTab = 'characters' | 'simulator' | 'debate' | 'logs' | 'settings' | 'deploy';
+type ActiveTab =
+  | 'characters'
+  | 'simulator'
+  | 'debate'
+  | 'sender'
+  | 'logs'
+  | 'settings'
+  | 'deploy';
 
 export default function App() {
   const [authenticated, setAuthenticated] = useState(false);
@@ -228,6 +237,7 @@ export default function App() {
     { id: 'characters', label: 'Characters', icon: Users },
     { id: 'simulator', label: 'Simulator & Memory', icon: MessageSquare },
     { id: 'debate', label: 'Debate Arena', icon: Swords },
+    { id: 'sender', label: 'Send to Discord', icon: Send },
     { id: 'logs', label: 'Logs & Gateway', icon: Activity },
     { id: 'settings', label: 'Settings', icon: Settings },
     { id: 'deploy', label: 'Vercel & Supabase', icon: Server },
@@ -237,6 +247,7 @@ export default function App() {
     characters: 'Character Studio',
     simulator: 'Simulator & Memory',
     debate: 'Debate Arena',
+    sender: 'Send to Discord',
     logs: 'Logs & Live Gateway',
     settings: 'Runtime Settings',
     deploy: 'Deploy & Setup',
@@ -409,6 +420,15 @@ export default function App() {
               defaultGuildId={defaultGuildId}
               settings={appSettings}
               onOpenSettings={() => setActiveTab('settings')}
+            />
+          )}
+
+          {activeTab === 'sender' && (
+            <DiscordSenderView
+              characters={characters}
+              discordGuilds={discordGuilds}
+              defaultGuildId={defaultGuildId}
+              settings={appSettings}
             />
           )}
 
