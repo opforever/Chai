@@ -254,7 +254,11 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 flex">
+    <div
+      className={`${
+        activeTab === 'sender' ? 'h-screen overflow-hidden' : 'min-h-screen'
+      } bg-slate-950 text-slate-100 flex`}
+    >
       {/* Mobile Sidebar Backdrop */}
       {mobileNavOpen && (
         <div
@@ -339,7 +343,7 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
         <header className="h-16 px-6 border-b border-slate-800 flex items-center justify-between gap-4 bg-slate-950/90 sticky top-0 z-20 backdrop-blur">
           <div className="flex items-center gap-3 min-w-0">
             <button

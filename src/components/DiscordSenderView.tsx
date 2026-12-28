@@ -505,7 +505,7 @@ export function DiscordSenderView({
   };
 
   return (
-    <div className="flex-1 min-h-0 h-[calc(100vh-4rem)] flex bg-[#313338] text-slate-100 overflow-hidden relative">
+    <div className="flex-1 min-h-0 flex bg-[#313338] text-slate-100 overflow-hidden relative">
       {/* Mobile Channel Drawer Backdrop */}
       {mobileChannelsOpen && (
         <div
@@ -607,6 +607,7 @@ export function DiscordSenderView({
                 name={effectivePreviewName}
                 avatarUrl={null}
                 size="sm"
+                shape="circle"
               />
             )}
           </div>
@@ -672,6 +673,7 @@ export function DiscordSenderView({
                 })
               }
               disabled={!channelId || messagesLoading}
+              aria-label="Refresh messages"
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#2b2d31] hover:bg-[#383a40] disabled:opacity-40 text-xs font-medium text-slate-200 transition-colors"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${messagesLoading ? 'animate-spin' : ''}`} />
@@ -682,6 +684,7 @@ export function DiscordSenderView({
               type="button"
               onClick={scrollToBottom}
               disabled={channelMessages.length === 0}
+              aria-label="Jump to latest"
               title="Jump to latest"
               className="p-1.5 rounded-md bg-[#2b2d31] hover:bg-[#383a40] disabled:opacity-40 text-slate-200 transition-colors"
             >
@@ -691,6 +694,7 @@ export function DiscordSenderView({
             <button
               type="button"
               onClick={() => setIdentityExpanded((v) => !v)}
+              aria-label="Bot Setup"
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
                 identityExpanded
                   ? 'bg-indigo-600 text-white'
@@ -813,6 +817,7 @@ export function DiscordSenderView({
                             name={msg.authorName}
                             avatarUrl={null}
                             size="md"
+                            shape="circle"
                           />
                         )}
                       </div>
@@ -939,8 +944,8 @@ export function DiscordSenderView({
                 </div>
 
                 {/* Mute AI Replies Toggle (ON by default) */}
-                <div className="flex items-center gap-2.5">
-                  <div className="text-right">
+                <div className="flex items-center justify-between sm:justify-end gap-2.5 w-full sm:w-auto">
+                  <div className="text-left sm:text-right">
                     <div className="text-xs font-medium text-slate-200">
                       Don&apos;t send replies to AI
                     </div>
@@ -1053,6 +1058,7 @@ export function DiscordSenderView({
                   name={effectivePreviewName}
                   avatarUrl={null}
                   size="sm"
+                  shape="circle"
                 />
               )}
             </div>
@@ -1069,7 +1075,7 @@ export function DiscordSenderView({
                   void submitMessage();
                 }
               }}
-              placeholder={`Message #${selectedChannel?.name || 'channel'} as ${effectivePreviewName} (Enter to send, Shift+Enter for new line)`}
+              placeholder={`Message #${selectedChannel?.name || 'channel'} as ${effectivePreviewName}`}
               className="flex-1 bg-transparent text-sm text-[#dbdee1] placeholder:text-[#949ba4] focus:outline-none resize-none max-h-36 py-1"
             />
 
