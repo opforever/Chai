@@ -26,6 +26,7 @@ interface SentRecord {
   username: string;
   avatarUrl: string | null;
   content: string;
+  muteReplies: boolean;
   linkedCharacterName: string | null;
   sentAt: string;
 }
@@ -71,7 +72,7 @@ export function DiscordSenderView({
   );
   const [characterDisplayName, setCharacterDisplayName] = useState<string>('');
   const [characterAvatarOverride, setCharacterAvatarOverride] = useState<string>('');
-  const [linkToCharacter, setLinkToCharacter] = useState<boolean>(true);
+  const [muteReplies, setMuteReplies] = useState<boolean>(true);
 
   const [customName, setCustomName] = useState<string>('');
   const [customAvatarUrl, setCustomAvatarUrl] = useState<string>('');
@@ -195,7 +196,7 @@ export function DiscordSenderView({
               username: characterDisplayName.trim() || selectedCharacter.name,
               avatarUrl: characterAvatarOverride.trim() || undefined,
               useCharacterAvatar: true,
-              linkToCharacter,
+              muteReplies,
               content,
             }
           : {
@@ -203,7 +204,7 @@ export function DiscordSenderView({
               channelId,
               username: customName.trim(),
               avatarUrl: customAvatarUrl.trim() || undefined,
-              linkToCharacter: false,
+              muteReplies,
               content,
             };
 
@@ -216,6 +217,7 @@ export function DiscordSenderView({
         ok?: boolean;
         messageId?: string;
         username?: string;
+        muteReplies?: boolean;
         error?: string;
       };
 
@@ -225,6 +227,7 @@ export function DiscordSenderView({
 
       const channelName = selectedChannel?.name || channelId;
       const sentName = data.username || effectivePreviewName;
+      const wasMuted = typeof data.muteReplies === 'boolean' ? data.muteReplies : muteReplies;
       setSuccessInfo({
         messageId: data.messageId || '',
         channelName,
@@ -240,8 +243,9 @@ export function DiscordSenderView({
           username: sentName,
           avatarUrl: effectivePreviewAvatar,
           content,
+          muteReplies: wasMuted,
           linkedCharacterName:
-            mode === 'character' && linkToCharacter && selectedCharacter
+            mode === 'character' && !wasMuted && selectedCharacter
               ? selectedCharacter.name
               : null,
           sentAt: new Date().toLocaleTimeString([], {
@@ -454,19 +458,6 @@ export function DiscordSenderView({
                   />
                 </div>
               </div>
-
-              <label className="flex items-start gap-2.5 text-xs text-slate-300 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={linkToCharacter}
-                  onChange={(e) => setLinkToCharacter(e.target.checked)}
-                  className="mt-0.5 rounded border-slate-700 bg-slate-950 text-indigo-600 focus:ring-indigo-500"
-                />
-                <span>
-                  Allow Discord users to click <strong>Reply</strong> on this message to continue chatting with{' '}
-                  <strong>{selectedCharacter?.name || 'this character'}</strong>
-                </span>
-              </label>
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -528,6 +519,40 @@ export function DiscordSenderView({
               placeholder="Write the message to post in Discord... (Ctrl/Cmd + Enter to send)"
               className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-indigo-500 resize-y"
             />
+          </div>
+
+          {/* Reply Blocking Toggle (ON by default) */}
+          <div className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-slate-950 border border-slate-800">
+            <div className="space-y-0.5">
+              <div className="text-xs font-medium text-slate-200">
+                Don&apos;t send replies to AI
+              </div>
+              <p className="text-[11px] text-slate-400">
+                {muteReplies
+                  ? 'On: users replying to this message in Discord will not trigger an AI reply.'
+                  : mode === 'character' && selectedCharacter
+                    ? `Off: users replying to this message will trigger ${selectedCharacter.name} AI to respond.`
+                    : 'Off: replies matching a character name may trigger an AI response.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={muteReplies}
+              aria-label="Don't send replies to AI"
+              onClick={() => setMuteReplies((v) => !v)}
+              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                muteReplies
+                  ? 'bg-indigo-600 border-indigo-500'
+                  : 'bg-slate-800 border-slate-700'
+              }`}
+            >
+              <span
+                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                  muteReplies ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
           </div>
 
           <div className="flex items-center justify-between gap-3 pt-1">
@@ -631,9 +656,11 @@ export function DiscordSenderView({
                     </p>
                     <div className="flex items-center justify-between pt-1">
                       <span className="text-[11px] text-slate-500 font-mono">
-                        {item.linkedCharacterName
-                          ? `Reply-linked: ${item.linkedCharacterName}`
-                          : 'One-off webhook'}
+                        {item.muteReplies
+                          ? 'AI replies muted'
+                          : item.linkedCharacterName
+                            ? `Reply-linked: ${item.linkedCharacterName}`
+                            : 'One-off webhook'}
                       </span>
                       <button
                         type="button"

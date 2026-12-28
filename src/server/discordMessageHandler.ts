@@ -5,6 +5,7 @@ import {
   getChannelWebhook,
   getWebhookMessageCharacter,
   hasProcessedDiscordMessage,
+  isMessageRepliesMuted,
   listCharacters,
 } from './db.js';
 import {
@@ -88,13 +89,17 @@ export async function handleDiscordMessageEvent(
   }
 
   let repliedCharacterId: string | null = null;
+  let repliedToMutedManualMessage = false;
   if (event.referenced_message?.id) {
-    repliedCharacterId = await getWebhookMessageCharacter(event.referenced_message.id);
-    // Fallback: match by webhook author display name if message predates DB record
-    if (!repliedCharacterId && event.referenced_message.author?.username) {
-      const refName = event.referenced_message.author.username.trim().toLowerCase();
-      const byName = characters.find((c) => c.name.trim().toLowerCase() === refName);
-      if (byName) repliedCharacterId = byName.id;
+    repliedToMutedManualMessage = await isMessageRepliesMuted(event.referenced_message.id);
+    if (!repliedToMutedManualMessage) {
+      repliedCharacterId = await getWebhookMessageCharacter(event.referenced_message.id);
+      // Fallback: match by webhook author display name if message predates DB record
+      if (!repliedCharacterId && event.referenced_message.author?.username) {
+        const refName = event.referenced_message.author.username.trim().toLowerCase();
+        const byName = characters.find((c) => c.name.trim().toLowerCase() === refName);
+        if (byName) repliedCharacterId = byName.id;
+      }
     }
   }
 
@@ -129,7 +134,7 @@ export async function handleDiscordMessageEvent(
     const typedPlainAtMention = /(^|\s)@[a-z0-9_]/i.test(event.content);
     const looksIntended = mentionedBot || repliedToBotOrWebhook || typedPlainAtMention;
 
-    if (looksIntended) {
+    if (looksIntended && !repliedToMutedManualMessage) {
       await appendActivityLog({
         level: 'warn',
         source: 'gateway',
@@ -138,7 +143,12 @@ export async function handleDiscordMessageEvent(
         channel_id: event.channel_id,
       });
     }
-    return { handled: false, reason: 'no_mention_or_reply_match' };
+    return {
+      handled: false,
+      reason: repliedToMutedManualMessage
+        ? 'reply_to_muted_manual_message'
+        : 'no_mention_or_reply_match',
+    };
   }
 
   const botToken = process.env.DISCORD_BOT_TOKEN;

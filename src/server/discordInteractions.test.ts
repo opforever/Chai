@@ -1947,7 +1947,13 @@ test('POST /api/discord/send-message sends custom name/avatar and saved characte
   const http = await import('node:http');
   const { createApiApp } = await import('./app');
   const { issueSessionToken } = await import('./auth');
-  const { createCharacter, deleteCharacter, getWebhookMessageCharacter } = await import('./db');
+  const {
+    createCharacter,
+    deleteCharacter,
+    getWebhookMessageCharacter,
+    isMessageRepliesMuted,
+  } = await import('./db');
+  const { handleDiscordMessageEvent } = await import('./discordMessageHandler');
 
   const origFetch = globalThis.fetch;
   const origBotToken = process.env.DISCORD_BOT_TOKEN;
@@ -2031,8 +2037,8 @@ test('POST /api/discord/send-message sends custom name/avatar and saved characte
     });
     assert.equal(badAvatarRes.status, 400);
 
-    // 3. Sends custom name + custom HTTPS avatar without linking to any AI character
-    const customRes = await origFetch(`${baseUrl}/api/discord/send-message`, {
+    // 3. Sends as saved character with default-ON muteReplies (omitting muteReplies -> true)
+    const mutedCharRes = await origFetch(`${baseUrl}/api/discord/send-message`, {
       method: 'POST',
       headers: {
         Authorization: `Bearer ${token}`,
@@ -2041,23 +2047,43 @@ test('POST /api/discord/send-message sends custom name/avatar and saved characte
       body: JSON.stringify({
         guildId: '140000000000000001',
         channelId: '1507434278290587809',
-        username: 'System Herald',
-        avatarUrl: 'https://cdn.example.com/herald.png',
-        content: 'Server maintenance complete!',
-        linkToCharacter: false,
+        characterId: savedChar.id,
+        username: 'SenderPersona',
+        content: 'Manual message from web',
       }),
     });
-    assert.equal(customRes.status, 200);
-    const customJson = (await customRes.json()) as { ok: boolean; messageId: string };
-    assert.equal(customJson.ok, true);
-    assert.equal(customJson.messageId, 'sent-msg-1');
-    assert.equal(webhookPayloads[0].body.username, 'System Herald');
-    assert.equal(webhookPayloads[0].body.avatar_url, 'https://cdn.example.com/herald.png');
-    assert.equal(webhookPayloads[0].body.content, 'Server maintenance complete!');
-    const notLinked = await getWebhookMessageCharacter('sent-msg-1');
-    assert.equal(notLinked, null);
+    assert.equal(mutedCharRes.status, 200);
+    const mutedJson = (await mutedCharRes.json()) as {
+      ok: boolean;
+      messageId: string;
+      muteReplies: boolean;
+      linkedCharacterId: string | null;
+    };
+    assert.equal(mutedJson.ok, true);
+    assert.equal(mutedJson.messageId, 'sent-msg-1');
+    assert.equal(mutedJson.muteReplies, true);
+    assert.equal(mutedJson.linkedCharacterId, null);
+    assert.equal(await isMessageRepliesMuted('sent-msg-1'), true);
+    assert.equal(await getWebhookMessageCharacter('sent-msg-1'), null);
 
-    // 4. Sends as saved character with reply-linking + proxied avatar URL
+    // Replying in Discord to sent-msg-1 (even though author username matches 'SenderPersona') MUST NOT trigger AI
+    const replyOutcome = await handleDiscordMessageEvent({
+      id: 'discord-user-reply-to-muted-1',
+      channel_id: '1507434278290587809',
+      guild_id: '140000000000000001',
+      content: 'wait why did you say that?',
+      author: { id: 'human-reply-1', username: 'husSON', bot: false },
+      referenced_message: {
+        id: 'sent-msg-1',
+        content: 'Manual message from web',
+        webhook_id: 'wh-send-1',
+        author: { id: 'wh-send-1', username: 'SenderPersona', bot: true },
+      },
+    });
+    assert.equal(replyOutcome.handled, false);
+    assert.equal(replyOutcome.reason, 'reply_to_muted_manual_message');
+
+    // 4. Sends as saved character with muteReplies: false -> reply-linking + proxied avatar URL
     const charRes = await origFetch(`${baseUrl}/api/discord/send-message`, {
       method: 'POST',
       headers: {
@@ -2070,7 +2096,7 @@ test('POST /api/discord/send-message sends custom name/avatar and saved characte
         characterId: savedChar.id,
         username: 'Custom Alias',
         useCharacterAvatar: true,
-        linkToCharacter: true,
+        muteReplies: false,
         content: 'Hey chat, what did I miss?',
       }),
     });
@@ -2078,9 +2104,11 @@ test('POST /api/discord/send-message sends custom name/avatar and saved characte
     const charJson = (await charRes.json()) as {
       ok: boolean;
       messageId: string;
+      muteReplies: boolean;
       linkedCharacterId: string;
     };
     assert.equal(charJson.ok, true);
+    assert.equal(charJson.muteReplies, false);
     assert.equal(charJson.linkedCharacterId, savedChar.id);
     assert.equal(webhookPayloads[1].body.username, 'Custom Alias');
     assert.match(

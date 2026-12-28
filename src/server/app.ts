@@ -28,6 +28,7 @@ import {
   listAllScopeMessages,
   listCharacters,
   listScopesForCharacter,
+  markMessageRepliesMuted,
   requestDebateHalt,
   resetAppSettings,
   saveAppSettings,
@@ -505,7 +506,13 @@ export function createApiApp() {
         effectiveAvatarUrl = checked.url;
       }
 
-      const linkToCharacter = Boolean(body.linkToCharacter && character);
+      const muteReplies =
+        typeof body.muteReplies === 'boolean'
+          ? body.muteReplies
+          : body.linkToCharacter === true
+            ? false
+            : true;
+      const linkToCharacter = Boolean(!muteReplies && character);
 
       const sent = await sendDiscordWebhookMessage({
         channelId,
@@ -532,11 +539,15 @@ export function createApiApp() {
         return;
       }
 
+      if (muteReplies) {
+        await markMessageRepliesMuted(sent.messageId);
+      }
+
       await appendActivityLog({
         level: 'info',
         source: 'webhook',
         title: `Web message sent as ${username}`,
-        detail: rawContent.trim().slice(0, 180),
+        detail: `${rawContent.trim().slice(0, 160)}${muteReplies ? ' [AI replies muted]' : ''}`,
         channel_id: channelId,
         character_name: username,
       });
@@ -547,6 +558,7 @@ export function createApiApp() {
         channelId,
         guildId,
         username,
+        muteReplies,
         linkedCharacterId: linkToCharacter ? character!.id : null,
       });
     } catch (err) {

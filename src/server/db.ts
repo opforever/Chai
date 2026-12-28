@@ -36,6 +36,7 @@ interface LocalStoreData {
   settings?: AppSettings;
   debateSessions?: DebateSessionState[];
   debateCheckpoints?: DebateCheckpoint[];
+  mutedReplyMessageIds?: string[];
 }
 
 const DEFAULT_SEED_CHARACTERS: Character[] = [
@@ -126,6 +127,7 @@ function createInitialStore(): LocalStoreData {
     settings: { ...DEFAULT_APP_SETTINGS },
     debateSessions: [],
     debateCheckpoints: [],
+    mutedReplyMessageIds: [],
   };
 }
 
@@ -654,6 +656,120 @@ export async function getWebhookMessageCharacter(
     store.webhookMessages.find((w) => w.discord_message_id === discordMessageId)?.character_id ??
     null
   );
+}
+
+const MUTED_REPLIES_ROW_ID = 'muted_reply_messages';
+const MUTED_REPLIES_SENTINEL_ID = '00000000-0000-4000-8000-00000000ff02';
+const MUTED_REPLIES_SENTINEL_USER = '__harborcord_muted_replies__';
+const MAX_MUTED_REPLY_IDS = 500;
+let mutedReplyCache: { ids: Set<string>; fetchedAt: number } | null = null;
+
+async function readMutedReplyIds(): Promise<string[]> {
+  if (getStorageMode() !== 'supabase') {
+    const store = readLocalStore();
+    return Array.isArray(store.mutedReplyMessageIds) ? store.mutedReplyMessageIds : [];
+  }
+
+  try {
+    const sb = getSupabase();
+    const { data, error } = await sb
+      .from('app_settings')
+      .select('settings')
+      .eq('id', MUTED_REPLIES_ROW_ID)
+      .maybeSingle();
+
+    if (!error && data?.settings && Array.isArray((data.settings as { ids?: unknown }).ids)) {
+      return (data.settings as { ids: unknown[] }).ids
+        .map((x) => String(x || '').trim())
+        .filter(Boolean);
+    }
+
+    const { data: fallbackRow } = await sb
+      .from('character_drafts')
+      .select('appearance')
+      .eq('id', MUTED_REPLIES_SENTINEL_ID)
+      .eq('user_id', MUTED_REPLIES_SENTINEL_USER)
+      .maybeSingle();
+
+    if (fallbackRow?.appearance) {
+      const parsed = JSON.parse(String(fallbackRow.appearance)) as { ids?: unknown };
+      if (Array.isArray(parsed.ids)) {
+        return parsed.ids.map((x) => String(x || '').trim()).filter(Boolean);
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  return mutedReplyCache ? Array.from(mutedReplyCache.ids) : [];
+}
+
+export async function markMessageRepliesMuted(discordMessageId: string): Promise<void> {
+  const cleanId = discordMessageId.trim();
+  if (!cleanId) return;
+
+  const existing = await readMutedReplyIds();
+  const nextIds = [cleanId, ...existing.filter((id) => id !== cleanId)].slice(
+    0,
+    MAX_MUTED_REPLY_IDS
+  );
+  mutedReplyCache = { ids: new Set(nextIds), fetchedAt: Date.now() };
+
+  if (getStorageMode() !== 'supabase') {
+    const store = readLocalStore();
+    store.mutedReplyMessageIds = nextIds;
+    writeLocalStore(store);
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  const sb = getSupabase();
+  const { error } = await sb.from('app_settings').upsert(
+    {
+      id: MUTED_REPLIES_ROW_ID,
+      settings: { ids: nextIds },
+      updated_at: nowIso,
+    },
+    { onConflict: 'id' }
+  );
+
+  if (error) {
+    await sb.from('character_drafts').upsert(
+      {
+        id: MUTED_REPLIES_SENTINEL_ID,
+        user_id: MUTED_REPLIES_SENTINEL_USER,
+        username: 'muted_replies',
+        guild_id: null,
+        channel_id: null,
+        avatar_url: null,
+        name: 'HarborCord Muted Reply IDs',
+        personality_traits: [],
+        gender: 'Other',
+        appearance: JSON.stringify({ ids: nextIds }),
+        created_at: nowIso,
+        expires_at: '2099-01-01T00:00:00.000Z',
+      },
+      { onConflict: 'id' }
+    );
+  }
+}
+
+export async function isMessageRepliesMuted(discordMessageId: string): Promise<boolean> {
+  const cleanId = discordMessageId.trim();
+  if (!cleanId) return false;
+
+  if (mutedReplyCache?.ids.has(cleanId)) {
+    return true;
+  }
+
+  const now = Date.now();
+  if (mutedReplyCache && now - mutedReplyCache.fetchedAt < 3_000) {
+    return false;
+  }
+
+  const ids = await readMutedReplyIds();
+  mutedReplyCache = { ids: new Set(ids), fetchedAt: now };
+  return mutedReplyCache.ids.has(cleanId);
 }
 
 // ---------------------------------------------------------------------------
