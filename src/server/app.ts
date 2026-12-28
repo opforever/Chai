@@ -57,6 +57,7 @@ import {
   deleteDiscordRole,
   ensureMentionableCharacterRole,
   listBotGuilds,
+  listChannelMessages,
   listGuildTextChannels,
   registerSlashCommands,
   sendChannelReplyMessage,
@@ -419,6 +420,52 @@ export function createApiApp() {
     const channels = await listGuildTextChannels(requestedGuild, botToken);
     res.json({ configured: true, guildId: requestedGuild, channels });
   });
+
+  app.get(
+    '/api/discord/channels/:channelId/messages',
+    requireWebAdminAuth,
+    async (req: Request, res: Response) => {
+      const botToken = (process.env.DISCORD_BOT_TOKEN || '').trim();
+      if (!botToken) {
+        res.status(503).json({
+          error: 'DISCORD_BOT_TOKEN is not configured on the server.',
+        });
+        return;
+      }
+
+      const channelId = String(req.params.channelId || '').trim();
+      if (!/^\d{15,25}$/.test(channelId)) {
+        res.status(400).json({ error: 'Invalid Discord channel ID.' });
+        return;
+      }
+
+      const rawBefore =
+        typeof req.query.before === 'string' ? req.query.before.trim() : '';
+      if (rawBefore && !/^\d{15,25}$/.test(rawBefore)) {
+        res.status(400).json({ error: 'Invalid pagination cursor.' });
+        return;
+      }
+
+      const parsedLimit = Number(req.query.limit ?? 100);
+      const limit = Number.isFinite(parsedLimit)
+        ? Math.max(1, Math.min(100, Math.round(parsedLimit)))
+        : 100;
+
+      const result = await listChannelMessages({
+        channelId,
+        botToken,
+        limit,
+        before: rawBefore || null,
+      });
+
+      if (!result.ok) {
+        res.status(502).json({ error: result.error });
+        return;
+      }
+
+      res.json(result);
+    }
+  );
 
   app.post('/api/discord/send-message', requireWebAdminAuth, async (req: Request, res: Response) => {
     try {

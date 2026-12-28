@@ -110,72 +110,72 @@
       "guild_id": "guild-summon-1",
       "webhook_id": "wh-1",
       "webhook_token": "wh-tok-1",
-      "active_character_id": "1101bf67-0245-4e41-a736-3f399f8ae347",
+      "active_character_id": "c4ac50b8-eb85-4359-863f-73d05e82128c",
       "created_at": "2026-12-15T10:33:58.810Z",
-      "updated_at": "2026-12-28T12:51:35.904Z"
+      "updated_at": "2026-12-28T12:58:14.684Z"
     },
     {
       "channel_id": "ch-noise-1",
       "guild_id": "g-noise-1",
       "webhook_id": "wh-n1",
       "webhook_token": "tok-n1",
-      "active_character_id": "6eb68492-bb20-493a-87b0-4f105796bff6",
+      "active_character_id": "a5ed7bdf-87a3-4cfd-a440-1d1e968f5841",
       "created_at": "2026-12-15T12:53:42.903Z",
-      "updated_at": "2026-12-28T12:51:37.012Z"
+      "updated_at": "2026-12-28T12:58:15.784Z"
     },
     {
       "channel_id": "ch-debate-1",
       "guild_id": "g-debate-1",
       "webhook_id": "wh-deb-1",
       "webhook_token": "tok-deb-1",
-      "active_character_id": "71e9a8e4-be4a-47cb-aea4-4ed1cf2a2ea6",
+      "active_character_id": "ec7d4d9d-16fc-464f-87ce-b862c46e5dd1",
       "created_at": "2026-12-15T12:53:42.913Z",
-      "updated_at": "2026-12-28T12:51:37.437Z"
+      "updated_at": "2026-12-28T12:58:16.210Z"
     },
     {
       "channel_id": "ch-halt-1",
       "guild_id": "g-halt-1",
       "webhook_id": "wh-h1",
       "webhook_token": "tok-h1",
-      "active_character_id": "6f110912-0a9f-4e29-bc95-c323823c8885",
+      "active_character_id": "c8fba03e-cba2-4759-9b88-09d213b84049",
       "created_at": "2026-12-15T13:21:08.698Z",
-      "updated_at": "2026-12-28T12:51:37.482Z"
+      "updated_at": "2026-12-28T12:58:16.254Z"
     },
     {
       "channel_id": "ch-chunk",
       "guild_id": "g-chunk",
       "webhook_id": "wh-c1",
       "webhook_token": "tok-c1",
-      "active_character_id": "3111c99b-2bd4-492d-aba0-96bc5e0378fa",
+      "active_character_id": "4777f79f-c8dc-453d-a850-8664a5526b51",
       "created_at": "2026-12-15T13:47:20.216Z",
-      "updated_at": "2026-12-28T12:51:37.645Z"
+      "updated_at": "2026-12-28T12:58:16.407Z"
     },
     {
       "channel_id": "ch-reply-clean",
       "guild_id": "g-reply-clean",
       "webhook_id": "wh-rc1",
       "webhook_token": "tok-rc1",
-      "active_character_id": "d8aeeb5a-84ff-4e08-bb02-e72fd58c26ec",
+      "active_character_id": "5f91b980-5f04-44a7-a2f7-0ebc691af620",
       "created_at": "2026-12-15T14:52:23.745Z",
-      "updated_at": "2026-12-28T12:51:37.688Z"
+      "updated_at": "2026-12-28T12:58:16.451Z"
     },
     {
       "channel_id": "chan-risha-test",
       "guild_id": "guild-risha-test",
       "webhook_id": "wh-risha",
       "webhook_token": "tok-risha",
-      "active_character_id": "bc02ec8f-9683-45e4-aefa-3a2cc7455d0a",
+      "active_character_id": "144eadc5-1ac9-492a-a14c-22b78f7dadca",
       "created_at": "2026-12-16T09:43:51.532Z",
-      "updated_at": "2026-12-28T12:51:37.713Z"
+      "updated_at": "2026-12-28T12:58:16.481Z"
     },
     {
       "channel_id": "1507434278290587809",
       "guild_id": "140000000000000001",
       "webhook_id": "wh-send-1",
       "webhook_token": "tok-send-1",
-      "active_character_id": "8fb58dfe-5a79-49fa-98be-9a1f7c4d3c82",
+      "active_character_id": "46a67a51-b7e8-4824-9da4-59245161d319",
       "created_at": "2026-12-28T12:45:11.720Z",
-      "updated_at": "2026-12-28T12:51:38.004Z"
+      "updated_at": "2026-12-28T12:58:16.826Z"
     }
   ],
   "webhookMessages": [],
@@ -184,7 +184,7 @@
   "memoryFacts": [],
   "activityLogs": [
     {
-      "id": "9ea903e2-cb08-4c27-9be1-c8dfee2eeb16",
+      "id": "66998e60-a16c-40a7-a096-74ec9791c766",
       "level": "info",
       "source": "webhook",
       "title": "Web message sent as Custom Alias",
@@ -192,10 +192,10 @@
       "channel_id": "1507434278290587809",
       "character_name": "Custom Alias",
       "latency_ms": null,
-      "created_at": "2026-12-28T12:51:38.006Z"
+      "created_at": "2026-12-28T12:58:16.827Z"
     },
     {
-      "id": "40318fbe-d5cc-4c8b-9d45-3ad872c19830",
+      "id": "89f19cc1-d272-4992-b1f9-32129b1136fc",
       "level": "info",
       "source": "webhook",
       "title": "Web message sent as SenderPersona",
@@ -203,18 +203,18 @@
       "channel_id": "1507434278290587809",
       "character_name": "SenderPersona",
       "latency_ms": null,
-      "created_at": "2026-12-28T12:51:37.998Z"
+      "created_at": "2026-12-28T12:58:16.821Z"
     },
     {
-      "id": "9dc8eb92-6193-49ac-a5aa-1078a8c0cd0a",
+      "id": "7f5adcff-907d-4b6a-93ff-d78e426ee074",
       "level": "info",
       "source": "gateway",
       "title": "Replied as ℜ𝔦𝔰𝔥𝔞𝔴 (role_mention)",
       "detail": "husSON (@opforever): \"dyk whose husson 💔 ?\" → \"broh ofc ik husson co admin of robloxistan\"",
       "channel_id": "chan-risha-test",
       "character_name": "ℜ𝔦𝔰𝔥𝔞𝔴",
-      "latency_ms": 12,
-      "created_at": "2026-12-28T12:51:37.720Z"
+      "latency_ms": 17,
+      "created_at": "2026-12-28T12:58:16.491Z"
     }
   ],
   "settings": {
@@ -242,11 +242,11 @@
     "publicAppUrl": "",
     "allowPlainMentionInDiscord": true,
     "quoteSlashTalkPrompt": true,
-    "updated_at": "2026-12-28T12:51:37.741Z"
+    "updated_at": "2026-12-28T12:58:16.526Z"
   },
   "debateSessions": [
     {
-      "id": "78531184-c1ed-4b34-88c2-3939f68e2f33",
+      "id": "0b2e4157-05a5-4885-9fbd-c2679bec3646",
       "scope_key": "channel:ch-chunk",
       "channel_id": "ch-chunk",
       "character_a_name": "ChunkA",
@@ -258,8 +258,8 @@
       "current_round": 2,
       "turns_completed": 4,
       "total_rounds": 2,
-      "started_at": "2026-12-28T12:51:37.553Z",
-      "updated_at": "2026-12-28T12:51:37.650Z"
+      "started_at": "2026-12-28T12:58:16.322Z",
+      "updated_at": "2026-12-28T12:58:16.412Z"
     }
   ],
   "debateCheckpoints": []

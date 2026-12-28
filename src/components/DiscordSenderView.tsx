@@ -1,9 +1,23 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  ArrowDown,
+  AtSign,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Hash,
+  PanelLeft,
+  Quote,
   RefreshCw,
   Send,
+  SlidersHorizontal,
   Sparkles,
   UserCog,
 } from 'lucide-react';
@@ -18,17 +32,27 @@ interface DiscordChannelOption {
   type: number;
 }
 
-interface SentRecord {
+interface ChannelMessageItem {
   id: string;
-  messageId: string;
-  channelId: string;
-  channelName: string;
-  username: string;
-  avatarUrl: string | null;
   content: string;
-  muteReplies: boolean;
-  linkedCharacterName: string | null;
-  sentAt: string;
+  timestamp: string;
+  authorId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatarUrl: string | null;
+  isBot: boolean;
+  isWebhook: boolean;
+  replyTo: {
+    id: string;
+    authorName: string;
+    content: string;
+  } | null;
+  attachments: Array<{
+    id: string;
+    filename: string;
+    url: string;
+    isImage: boolean;
+  }>;
 }
 
 interface DiscordSenderViewProps {
@@ -50,6 +74,51 @@ function sanitizePreviewAvatar(raw: string | null | undefined): string | null {
   return null;
 }
 
+function formatDiscordTimestamp(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const now = new Date();
+  const sameDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  const timeStr = dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  if (sameDay) return `Today at ${timeStr}`;
+  return `${dt.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${timeStr}`;
+}
+
+function formatShortTime(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function shouldGroupWithPrevious(
+  prev: ChannelMessageItem | undefined,
+  curr: ChannelMessageItem
+): boolean {
+  if (!prev || curr.replyTo) return false;
+  if (prev.authorName !== curr.authorName || prev.isBot !== curr.isBot) return false;
+  if (prev.authorAvatarUrl !== curr.authorAvatarUrl) return false;
+  const tPrev = Date.parse(prev.timestamp);
+  const tCurr = Date.parse(curr.timestamp);
+  if (!Number.isFinite(tPrev) || !Number.isFinite(tCurr)) return false;
+  return tCurr - tPrev >= 0 && tCurr - tPrev <= 5 * 60 * 1000;
+}
+
+function mergeMessagesChronological(
+  existing: ChannelMessageItem[],
+  incoming: ChannelMessageItem[]
+): ChannelMessageItem[] {
+  const map = new Map<string, ChannelMessageItem>();
+  for (const m of existing) map.set(m.id, m);
+  for (const m of incoming) map.set(m.id, m);
+  return Array.from(map.values()).sort((a, b) => {
+    if (a.id.length !== b.id.length) return a.id.length - b.id.length;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
 export function DiscordSenderView({
   characters,
   discordGuilds,
@@ -63,6 +132,7 @@ export function DiscordSenderView({
   const [channels, setChannels] = useState<DiscordChannelOption[]>([]);
   const [channelsLoading, setChannelsLoading] = useState(false);
   const [channelId, setChannelId] = useState<string>('');
+  const [mobileChannelsOpen, setMobileChannelsOpen] = useState(false);
 
   const [mode, setMode] = useState<IdentityMode>(
     characters.length > 0 ? 'character' : 'custom'
@@ -73,6 +143,7 @@ export function DiscordSenderView({
   const [characterDisplayName, setCharacterDisplayName] = useState<string>('');
   const [characterAvatarOverride, setCharacterAvatarOverride] = useState<string>('');
   const [muteReplies, setMuteReplies] = useState<boolean>(true);
+  const [identityExpanded, setIdentityExpanded] = useState<boolean>(true);
 
   const [customName, setCustomName] = useState<string>('');
   const [customAvatarUrl, setCustomAvatarUrl] = useState<string>('');
@@ -80,12 +151,24 @@ export function DiscordSenderView({
   const [content, setContent] = useState<string>('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [successInfo, setSuccessInfo] = useState<{
-    messageId: string;
-    channelName: string;
-    username: string;
+  const [sentNotice, setSentNotice] = useState<string | null>(null);
+
+  const [channelMessages, setChannelMessages] = useState<ChannelMessageItem[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  const [messagesError, setMessagesError] = useState<string | null>(null);
+  const [livePolling, setLivePolling] = useState(false);
+
+  const feedContainerRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingPrependScrollRef = useRef<{
+    prevScrollHeight: number;
+    prevScrollTop: number;
   } | null>(null);
-  const [history, setHistory] = useState<SentRecord[]>([]);
+  const shouldScrollBottomRef = useRef(false);
+  const activeChannelRef = useRef(channelId);
+  activeChannelRef.current = channelId;
 
   useEffect(() => {
     if (!guildId && initialGuild) {
@@ -98,6 +181,12 @@ export function DiscordSenderView({
       setSelectedCharacterId(characters[0].id);
     }
   }, [characters, selectedCharacterId]);
+
+  useEffect(() => {
+    if (!sentNotice) return;
+    const t = setTimeout(() => setSentNotice(null), 3500);
+    return () => clearTimeout(t);
+  }, [sentNotice]);
 
   const loadChannels = useCallback(
     async (targetGuild: string) => {
@@ -132,6 +221,159 @@ export function DiscordSenderView({
     void loadChannels(guildId);
   }, [guildId, loadChannels]);
 
+  const loadLatestMessages = useCallback(
+    async (
+      targetChannelId: string,
+      opts?: { preserveHistory?: boolean; scrollBottom?: boolean }
+    ) => {
+      if (!targetChannelId) {
+        setChannelMessages([]);
+        setHasMoreOlder(false);
+        return;
+      }
+      if (!opts?.preserveHistory) {
+        setMessagesLoading(true);
+      }
+      setMessagesError(null);
+      try {
+        const res = await apiFetch(
+          `/api/discord/channels/${encodeURIComponent(targetChannelId)}/messages?limit=100`
+        );
+        const data = (await res.json()) as {
+          ok?: boolean;
+          messages?: ChannelMessageItem[];
+          hasMore?: boolean;
+          error?: string;
+        };
+        if (activeChannelRef.current !== targetChannelId) return;
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || 'Failed to load channel messages.');
+        }
+        const fetched = Array.isArray(data.messages) ? data.messages : [];
+        if (opts?.scrollBottom) {
+          shouldScrollBottomRef.current = true;
+        }
+        if (opts?.preserveHistory) {
+          setChannelMessages((prev) => mergeMessagesChronological(prev, fetched));
+        } else {
+          setChannelMessages(fetched);
+          setHasMoreOlder(Boolean(data.hasMore));
+        }
+      } catch (err) {
+        if (activeChannelRef.current === targetChannelId) {
+          setMessagesError((err as Error).message);
+        }
+      } finally {
+        if (!opts?.preserveHistory && activeChannelRef.current === targetChannelId) {
+          setMessagesLoading(false);
+        }
+      }
+    },
+    []
+  );
+
+  const loadOlderMessages = useCallback(async () => {
+    if (!channelId || loadingOlder || !hasMoreOlder || channelMessages.length === 0) {
+      return;
+    }
+    const oldestId = channelMessages[0]?.id;
+    if (!oldestId) return;
+
+    const container = feedContainerRef.current;
+    if (container) {
+      pendingPrependScrollRef.current = {
+        prevScrollHeight: container.scrollHeight,
+        prevScrollTop: container.scrollTop,
+      };
+    }
+
+    setLoadingOlder(true);
+    setMessagesError(null);
+    const targetChannelId = channelId;
+    try {
+      const res = await apiFetch(
+        `/api/discord/channels/${encodeURIComponent(targetChannelId)}/messages?limit=100&before=${encodeURIComponent(oldestId)}`
+      );
+      const data = (await res.json()) as {
+        ok?: boolean;
+        messages?: ChannelMessageItem[];
+        hasMore?: boolean;
+        error?: string;
+      };
+      if (activeChannelRef.current !== targetChannelId) return;
+      if (!res.ok || !data.ok) {
+        pendingPrependScrollRef.current = null;
+        throw new Error(data.error || 'Failed to load older messages.');
+      }
+      const older = Array.isArray(data.messages) ? data.messages : [];
+      setHasMoreOlder(Boolean(data.hasMore));
+      if (older.length === 0) {
+        pendingPrependScrollRef.current = null;
+        return;
+      }
+      setChannelMessages((prev) => mergeMessagesChronological(older, prev));
+    } catch (err) {
+      pendingPrependScrollRef.current = null;
+      if (activeChannelRef.current === targetChannelId) {
+        setMessagesError((err as Error).message);
+      }
+    } finally {
+      if (activeChannelRef.current === targetChannelId) {
+        setLoadingOlder(false);
+      }
+    }
+  }, [channelId, channelMessages, hasMoreOlder, loadingOlder]);
+
+  useEffect(() => {
+    setChannelMessages([]);
+    setHasMoreOlder(false);
+    setMessagesError(null);
+    if (channelId) {
+      void loadLatestMessages(channelId, { scrollBottom: true });
+    }
+  }, [channelId, loadLatestMessages]);
+
+  useEffect(() => {
+    if (!livePolling || !channelId) return;
+    const timer = setInterval(() => {
+      void loadLatestMessages(channelId, { preserveHistory: true });
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [livePolling, channelId, loadLatestMessages]);
+
+  useLayoutEffect(() => {
+    const container = feedContainerRef.current;
+    if (!container) return;
+
+    if (pendingPrependScrollRef.current) {
+      const { prevScrollHeight, prevScrollTop } = pendingPrependScrollRef.current;
+      pendingPrependScrollRef.current = null;
+      const delta = container.scrollHeight - prevScrollHeight;
+      container.scrollTop = prevScrollTop + Math.max(0, delta);
+      return;
+    }
+
+    if (shouldScrollBottomRef.current) {
+      shouldScrollBottomRef.current = false;
+      container.scrollTop = container.scrollHeight;
+    }
+  }, [channelMessages]);
+
+  const handleFeedScroll = () => {
+    const container = feedContainerRef.current;
+    if (!container) return;
+    if (container.scrollTop <= 60 && hasMoreOlder && !loadingOlder && !messagesLoading) {
+      void loadOlderMessages();
+    }
+  };
+
+  const scrollToBottom = () => {
+    const container = feedContainerRef.current;
+    if (container) {
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+    }
+  };
+
   const selectedCharacter = useMemo(
     () => characters.find((c) => c.id === selectedCharacterId) ?? null,
     [characters, selectedCharacterId]
@@ -156,12 +398,29 @@ export function DiscordSenderView({
     return sanitizePreviewAvatar(customAvatarUrl);
   }, [mode, characterAvatarOverride, selectedCharacter, customAvatarUrl]);
 
-  const handleSend = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (sending) return;
+  const handleMentionAuthor = (msg: ChannelMessageItem) => {
+    const token =
+      !msg.isWebhook && /^\d{15,25}$/.test(msg.authorId)
+        ? `<@${msg.authorId}> `
+        : `@${msg.authorName} `;
+    setContent((prev) => (prev ? `${prev}${prev.endsWith(' ') ? '' : ' '}${token}` : token));
+    composerRef.current?.focus();
+  };
 
+  const handleQuoteMessage = (msg: ChannelMessageItem) => {
+    const snippet = (msg.content || '[attachment]').replace(/\n+/g, ' ').slice(0, 140);
+    const mention =
+      !msg.isWebhook && /^\d{15,25}$/.test(msg.authorId)
+        ? `<@${msg.authorId}>`
+        : `@${msg.authorName}`;
+    const quoted = `> ${msg.authorName}: ${snippet}\n${mention} `;
+    setContent((prev) => (prev ? `${prev}\n${quoted}` : quoted));
+    composerRef.current?.focus();
+  };
+
+  const submitMessage = async () => {
+    if (sending) return;
     setError(null);
-    setSuccessInfo(null);
 
     if (!channelId) {
       setError('Select a Discord channel first.');
@@ -217,7 +476,6 @@ export function DiscordSenderView({
         ok?: boolean;
         messageId?: string;
         username?: string;
-        muteReplies?: boolean;
         error?: string;
       };
 
@@ -225,37 +483,15 @@ export function DiscordSenderView({
         throw new Error(data.error || 'Could not send message to Discord.');
       }
 
-      const channelName = selectedChannel?.name || channelId;
-      const sentName = data.username || effectivePreviewName;
-      const wasMuted = typeof data.muteReplies === 'boolean' ? data.muteReplies : muteReplies;
-      setSuccessInfo({
-        messageId: data.messageId || '',
-        channelName,
-        username: sentName,
-      });
-
-      setHistory((prev) => [
-        {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          messageId: data.messageId || '',
-          channelId,
-          channelName,
-          username: sentName,
-          avatarUrl: effectivePreviewAvatar,
-          content,
-          muteReplies: wasMuted,
-          linkedCharacterName:
-            mode === 'character' && !wasMuted && selectedCharacter
-              ? selectedCharacter.name
-              : null,
-          sentAt: new Date().toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit',
-          }),
-        },
-        ...prev.slice(0, 14),
-      ]);
+      setSentNotice(
+        `Posted as ${data.username || effectivePreviewName} in #${selectedChannel?.name || channelId}`
+      );
       setContent('');
+
+      void loadLatestMessages(channelId, {
+        preserveHistory: true,
+        scrollBottom: true,
+      });
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -263,420 +499,600 @@ export function DiscordSenderView({
     }
   };
 
+  const handleFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitMessage();
+  };
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-display font-semibold text-slate-100">
-            Send as Bot / Character
-          </h2>
-          <p className="text-sm text-slate-400 mt-0.5">
-            Post directly into any Discord text channel using a saved character or any custom display name and avatar.
-          </p>
-        </div>
-      </div>
-
-      {error && (
+    <div className="flex-1 min-h-0 h-[calc(100vh-4rem)] flex bg-[#313338] text-slate-100 overflow-hidden relative">
+      {/* Mobile Channel Drawer Backdrop */}
+      {mobileChannelsOpen && (
         <div
-          role="alert"
-          className="px-4 py-3 rounded-lg bg-red-950/60 border border-red-800/70 text-sm text-red-200"
-        >
-          {error}
-        </div>
+          className="fixed inset-0 z-20 bg-black/60 md:hidden"
+          onClick={() => setMobileChannelsOpen(false)}
+          aria-hidden="true"
+        />
       )}
 
-      {successInfo && (
-        <div className="px-4 py-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-sm text-emerald-200 flex items-center gap-2.5">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span>
-            Sent to <span className="font-semibold">#{successInfo.channelName}</span> as{' '}
-            <span className="font-semibold">{successInfo.username}</span>
-            {successInfo.messageId ? (
-              <span className="text-emerald-300/70 font-mono text-xs ml-2">
-                (ID {successInfo.messageId})
-              </span>
-            ) : null}
-          </span>
-        </div>
-      )}
+      {/* Left Channel Rail */}
+      <aside
+        className={`fixed md:static inset-y-0 left-0 z-30 w-64 bg-[#2b2d31] border-r border-[#1e1f22] flex flex-col shrink-0 transition-transform md:translate-x-0 ${
+          mobileChannelsOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        {/* Server Selector Header */}
+        <div className="h-12 px-3 border-b border-[#1e1f22] flex items-center gap-2">
+          <div className="relative flex-1 min-w-0">
+            <select
+              value={guildId}
+              onChange={(e) => setGuildId(e.target.value)}
+              aria-label="Discord Server"
+              className="w-full appearance-none bg-transparent hover:bg-[#35373c] rounded-md px-2 py-1.5 pr-7 text-sm font-semibold text-white truncate cursor-pointer focus:outline-none"
+            >
+              {discordGuilds.length === 0 ? (
+                <option value="" className="bg-slate-900">
+                  No Discord servers
+                </option>
+              ) : (
+                discordGuilds.map((g) => (
+                  <option key={g.id} value={g.id} className="bg-slate-900 text-slate-100">
+                    {g.name}
+                  </option>
+                ))
+              )}
+            </select>
+            <ChevronDown className="w-4 h-4 text-slate-400 pointer-events-none absolute right-2 top-1/2 -translate-y-1/2" />
+          </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Composer Form */}
-        <form
-          onSubmit={handleSend}
-          className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-5"
-        >
-          {/* Server & Channel Selection */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                Discord Server
-              </label>
-              <select
-                value={guildId}
-                onChange={(e) => setGuildId(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
-              >
-                {discordGuilds.length === 0 ? (
-                  <option value="">No Discord servers found</option>
-                ) : (
-                  discordGuilds.map((g) => (
-                    <option key={g.id} value={g.id}>
-                      {g.name}
-                    </option>
-                  ))
-                )}
-              </select>
+          <button
+            type="button"
+            onClick={() => void loadChannels(guildId)}
+            disabled={channelsLoading || !guildId}
+            title="Refresh channels"
+            className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-[#35373c] disabled:opacity-40 transition-colors"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${channelsLoading ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+
+        {/* Text Channels List */}
+        <div className="flex-1 overflow-y-auto px-2 py-3 space-y-0.5">
+          <div className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Text Channels
+          </div>
+          {channelsLoading && channels.length === 0 ? (
+            <div className="px-2 py-4 text-xs text-slate-400">Loading channels...</div>
+          ) : channels.length === 0 ? (
+            <div className="px-2 py-4 text-xs text-slate-400">
+              No channels available in this server.
             </div>
+          ) : (
+            channels.map((ch) => {
+              const active = ch.id === channelId;
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => {
+                    setChannelId(ch.id);
+                    setMobileChannelsOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-sm transition-colors text-left ${
+                    active
+                      ? 'bg-[#404249] text-white font-medium'
+                      : 'text-[#949ba4] hover:bg-[#35373c] hover:text-slate-200'
+                  }`}
+                >
+                  <Hash className="w-4 h-4 shrink-0 text-[#80848e]" />
+                  <span className="truncate">{ch.name}</span>
+                </button>
+              );
+            })
+          )}
+        </div>
 
-            <div>
-              <div className="flex items-center justify-between mb-1.5">
-                <label className="text-xs font-medium text-slate-300">
-                  Target Channel
-                </label>
+        {/* Bottom Active Sender Status Strip (Discord User Dock) */}
+        <div className="px-3 py-2.5 bg-[#232428] border-t border-[#1e1f22] flex items-center gap-2.5">
+          <div className="shrink-0">
+            {effectivePreviewAvatar ? (
+              <img
+                src={effectivePreviewAvatar}
+                alt={`${effectivePreviewName} avatar`}
+                referrerPolicy="no-referrer"
+                className="w-8 h-8 rounded-full object-cover bg-slate-700"
+              />
+            ) : (
+              <CharacterAvatar
+                name={effectivePreviewName}
+                avatarUrl={null}
+                size="sm"
+              />
+            )}
+          </div>
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-semibold text-white truncate">
+              {effectivePreviewName}
+            </div>
+            <div className="text-[11px] text-slate-400 truncate">
+              {muteReplies ? 'Replies ignored by AI' : 'Replies trigger AI'}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setIdentityExpanded((v) => !v)}
+            title="Toggle sender controls"
+            className="p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-[#35373c] transition-colors"
+          >
+            <SlidersHorizontal className="w-4 h-4" />
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Discord Channel Workspace */}
+      <section className="flex-1 min-w-0 flex flex-col bg-[#313338]">
+        {/* Channel Top Header */}
+        <header className="h-12 px-4 border-b border-[#1e1f22] flex items-center justify-between gap-3 shrink-0 bg-[#313338]">
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileChannelsOpen(true)}
+              aria-label="Open channels list"
+              className="p-1.5 rounded-md text-slate-300 hover:text-white hover:bg-[#383a40] md:hidden"
+            >
+              <PanelLeft className="w-4 h-4" />
+            </button>
+            <Hash className="w-5 h-5 text-[#80848e] shrink-0" />
+            <h2 className="font-semibold text-sm sm:text-base text-white truncate">
+              {selectedChannel ? selectedChannel.name : 'Select a channel'}
+            </h2>
+            <span className="hidden sm:inline text-xs text-slate-400 shrink-0">
+              · {channelMessages.length} loaded
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none px-2 py-1 rounded-md hover:bg-[#383a40]">
+              <input
+                type="checkbox"
+                checked={livePolling}
+                onChange={(e) => setLivePolling(e.target.checked)}
+                className="rounded border-slate-600 bg-[#1e1f22] text-indigo-500 focus:ring-indigo-500"
+              />
+              <span>Live</span>
+            </label>
+
+            <button
+              type="button"
+              onClick={() =>
+                channelId &&
+                void loadLatestMessages(channelId, {
+                  preserveHistory: true,
+                  scrollBottom: true,
+                })
+              }
+              disabled={!channelId || messagesLoading}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#2b2d31] hover:bg-[#383a40] disabled:opacity-40 text-xs font-medium text-slate-200 transition-colors"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${messagesLoading ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">Refresh</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={scrollToBottom}
+              disabled={channelMessages.length === 0}
+              title="Jump to latest"
+              className="p-1.5 rounded-md bg-[#2b2d31] hover:bg-[#383a40] disabled:opacity-40 text-slate-200 transition-colors"
+            >
+              <ArrowDown className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIdentityExpanded((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+                identityExpanded
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-[#2b2d31] hover:bg-[#383a40] text-slate-200'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Bot Setup</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Inline Error / Notice Bar */}
+        {(error || messagesError || sentNotice) && (
+          <div className="px-4 pt-2.5 shrink-0 space-y-2">
+            {(error || messagesError) && (
+              <div
+                role="alert"
+                className="px-3.5 py-2 rounded-lg bg-red-950/75 border border-red-800/70 text-xs text-red-200 flex items-center justify-between gap-3"
+              >
+                <span>{error || messagesError}</span>
                 <button
                   type="button"
-                  onClick={() => void loadChannels(guildId)}
-                  disabled={channelsLoading || !guildId}
-                  className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200 disabled:opacity-50"
+                  onClick={() => {
+                    setError(null);
+                    setMessagesError(null);
+                  }}
+                  className="text-red-300 hover:text-white shrink-0"
                 >
-                  <RefreshCw
-                    className={`w-3 h-3 ${channelsLoading ? 'animate-spin' : ''}`}
-                  />
-                  Refresh
+                  Dismiss
                 </button>
               </div>
-              <select
-                value={channelId}
-                onChange={(e) => setChannelId(e.target.value)}
-                disabled={channelsLoading || channels.length === 0}
-                className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 focus:outline-none focus:border-indigo-500 disabled:opacity-60"
-              >
-                {channels.length === 0 ? (
-                  <option value="">
-                    {channelsLoading ? 'Loading channels...' : 'No text channels available'}
-                  </option>
-                ) : (
-                  channels.map((ch) => (
-                    <option key={ch.id} value={ch.id}>
-                      # {ch.name}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
+            )}
+            {sentNotice && (
+              <div className="px-3.5 py-2 rounded-lg bg-emerald-950/60 border border-emerald-800/70 text-xs text-emerald-200 flex items-center gap-2">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>{sentNotice}</span>
+              </div>
+            )}
           </div>
+        )}
 
-          {/* Identity Mode Switcher */}
-          <div>
-            <span className="block text-xs font-medium text-slate-300 mb-2">
-              Sender Identity
-            </span>
-            <div className="grid grid-cols-2 gap-2 p-1 rounded-lg bg-slate-950 border border-slate-800">
+        {/* Scrollable Discord Messages Feed */}
+        <div
+          ref={feedContainerRef}
+          onScroll={handleFeedScroll}
+          className="flex-1 overflow-y-auto px-4 py-3 space-y-0.5"
+        >
+          {hasMoreOlder && (
+            <div className="flex justify-center py-2">
               <button
                 type="button"
-                onClick={() => setMode('character')}
-                className={`inline-flex items-center justify-center gap-2 px-3 py-2 rounded-md text-xs font-medium transition-colors ${
-                  mode === 'character'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
+                onClick={() => void loadOlderMessages()}
+                disabled={loadingOlder}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-[#2b2d31] hover:bg-[#383a40] border border-[#1e1f22] text-xs font-medium text-slate-200 disabled:opacity-60 transition-colors"
               >
-                <Sparkles className="w-3.5 h-3.5" />
-                Saved Character
-              </button>
-              <button
-                type="button"
-                onClick={() => setMode('custom')}
-                className={`inline-flex items-center justify-center gap-2 px-3 py-2 rounded-md text-xs font-medium transition-colors ${
-                  mode === 'custom'
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                <UserCog className="w-3.5 h-3.5" />
-                Custom Name & Avatar
+                <ChevronUp className="w-3.5 h-3.5" />
+                {loadingOlder ? 'Loading older 100 messages...' : 'Load older 100 messages'}
               </button>
             </div>
-          </div>
+          )}
 
-          {mode === 'character' ? (
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Choose Character
-                </label>
-                <select
-                  value={selectedCharacterId}
-                  onChange={(e) => {
-                    setSelectedCharacterId(e.target.value);
-                    setCharacterDisplayName('');
-                    setCharacterAvatarOverride('');
-                  }}
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 focus:outline-none focus:border-indigo-500"
+          {!channelId ? (
+            <div className="h-full flex items-center justify-center text-sm text-slate-400">
+              Select a channel from the left sidebar to read and send messages.
+            </div>
+          ) : messagesLoading && channelMessages.length === 0 ? (
+            <div className="h-full flex items-center justify-center text-sm text-slate-400">
+              Loading latest 100 messages from #{selectedChannel?.name || channelId}...
+            </div>
+          ) : channelMessages.length === 0 ? (
+            <div className="h-full flex items-center justify-center text-sm text-slate-400">
+              No messages in #{selectedChannel?.name || channelId} yet.
+            </div>
+          ) : (
+            channelMessages.map((msg, idx) => {
+              const grouped = shouldGroupWithPrevious(channelMessages[idx - 1], msg);
+              return (
+                <div
+                  key={msg.id}
+                  className={`group relative rounded px-2 py-0.5 hover:bg-[#2e3035] transition-colors ${
+                    grouped ? 'mt-0' : 'mt-3.5 pt-1'
+                  }`}
                 >
-                  {characters.length === 0 ? (
-                    <option value="">No saved characters yet</option>
-                  ) : (
-                    characters.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))
+                  {/* Discord-style Reply Reference Line */}
+                  {msg.replyTo && (
+                    <div className="flex items-center gap-1.5 pl-4 mb-1 text-xs text-[#b5bac1] min-w-0">
+                      <span
+                        className="w-5 h-2.5 border-l-2 border-t-2 border-[#4e5058] rounded-tl-md shrink-0 mt-1"
+                        aria-hidden="true"
+                      />
+                      <span className="font-medium text-white shrink-0">
+                        {msg.replyTo.authorName}
+                      </span>
+                      <span className="truncate opacity-80">
+                        {msg.replyTo.content || '[attachment]'}
+                      </span>
+                    </div>
                   )}
-                </select>
+
+                  <div className="flex items-start gap-3.5">
+                    {/* Avatar or Compact Grouped Timestamp */}
+                    {grouped ? (
+                      <div className="w-10 shrink-0 text-right pr-1 select-none">
+                        <span className="opacity-0 group-hover:opacity-100 text-[10px] text-[#949ba4] font-mono leading-5">
+                          {formatShortTime(msg.timestamp)}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="w-10 shrink-0 mt-0.5">
+                        {msg.authorAvatarUrl ? (
+                          <img
+                            src={msg.authorAvatarUrl}
+                            alt={`${msg.authorName} avatar`}
+                            referrerPolicy="no-referrer"
+                            className="w-10 h-10 rounded-full object-cover bg-[#2b2d31]"
+                          />
+                        ) : (
+                          <CharacterAvatar
+                            name={msg.authorName}
+                            avatarUrl={null}
+                            size="md"
+                          />
+                        )}
+                      </div>
+                    )}
+
+                    {/* Message Body */}
+                    <div className="min-w-0 flex-1">
+                      {!grouped && (
+                        <div className="flex items-center gap-1.5 flex-wrap leading-snug">
+                          <span className="text-[15px] font-medium text-white">
+                            {msg.authorName}
+                          </span>
+                          {msg.isBot && (
+                            <span className="px-1.5 py-[1px] rounded bg-[#5865F2] text-[10px] font-semibold uppercase tracking-wide text-white leading-tight">
+                              APP
+                            </span>
+                          )}
+                          <span className="text-[11px] text-[#949ba4] ml-0.5">
+                            {formatDiscordTimestamp(msg.timestamp)}
+                          </span>
+                        </div>
+                      )}
+
+                      {msg.content && (
+                        <p className="text-[15px] leading-[1.375rem] text-[#dbdee1] whitespace-pre-wrap break-words">
+                          {msg.content}
+                        </p>
+                      )}
+
+                      {msg.attachments.length > 0 && (
+                        <div className="mt-1.5 flex flex-wrap gap-2">
+                          {msg.attachments.map((att) =>
+                            att.isImage ? (
+                              <a
+                                key={att.id}
+                                href={att.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="block rounded-lg overflow-hidden border border-[#1e1f22] max-w-sm"
+                              >
+                                <img
+                                  src={att.url}
+                                  alt={att.filename}
+                                  referrerPolicy="no-referrer"
+                                  className="max-h-60 object-contain bg-[#2b2d31]"
+                                />
+                              </a>
+                            ) : (
+                              <a
+                                key={att.id}
+                                href={att.url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center px-3 py-1.5 rounded-md bg-[#2b2d31] border border-[#1e1f22] text-xs text-indigo-300 hover:text-indigo-200"
+                              >
+                                {att.filename}
+                              </a>
+                            )
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Floating Hover Actions */}
+                  <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity absolute -top-2.5 right-3 flex items-center bg-[#2b2d31] border border-[#1e1f22] rounded-md shadow-md overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => handleMentionAuthor(msg)}
+                      title={`Mention ${msg.authorName}`}
+                      className="p-1.5 text-slate-300 hover:text-white hover:bg-[#383a40] transition-colors"
+                    >
+                      <AtSign className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleQuoteMessage(msg)}
+                      title={`Quote ${msg.authorName}`}
+                      className="p-1.5 text-slate-300 hover:text-white hover:bg-[#383a40] transition-colors"
+                    >
+                      <Quote className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Bottom Docked Identity Controls + Discord Message Bar */}
+        <form
+          onSubmit={handleFormSubmit}
+          className="px-4 pb-4 pt-2 border-t border-[#26282c] bg-[#313338] shrink-0 space-y-2.5"
+        >
+          {identityExpanded && (
+            <div className="bg-[#2b2d31] border border-[#1e1f22] rounded-lg p-3 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                {/* Identity Mode Switcher */}
+                <div className="inline-flex items-center gap-1 p-1 rounded-md bg-[#1e1f22]">
+                  <button
+                    type="button"
+                    onClick={() => setMode('character')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors ${
+                      mode === 'character'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    Saved Character
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('custom')}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors ${
+                      mode === 'custom'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <UserCog className="w-3 h-3" />
+                    Custom Name & Avatar
+                  </button>
+                </div>
+
+                {/* Mute AI Replies Toggle (ON by default) */}
+                <div className="flex items-center gap-2.5">
+                  <div className="text-right">
+                    <div className="text-xs font-medium text-slate-200">
+                      Don&apos;t send replies to AI
+                    </div>
+                    <div className="text-[11px] text-slate-400">
+                      {muteReplies
+                        ? 'Replies won’t trigger AI'
+                        : mode === 'character' && selectedCharacter
+                          ? `Replies trigger ${selectedCharacter.name}`
+                          : 'Replies not blocked by ID'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={muteReplies}
+                    aria-label="Don't send replies to AI"
+                    onClick={() => setMuteReplies((v) => !v)}
+                    className={`relative inline-flex h-5 w-10 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
+                      muteReplies
+                        ? 'bg-indigo-600 border-indigo-500'
+                        : 'bg-slate-700 border-slate-600'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                        muteReplies ? 'translate-x-5' : 'translate-x-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                    Display Name Override{' '}
-                    <span className="text-slate-500 font-normal">(optional)</span>
-                  </label>
+              {mode === 'character' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <select
+                    value={selectedCharacterId}
+                    onChange={(e) => {
+                      setSelectedCharacterId(e.target.value);
+                      setCharacterDisplayName('');
+                      setCharacterAvatarOverride('');
+                    }}
+                    aria-label="Choose saved character"
+                    className="px-2.5 py-1.5 rounded-md bg-[#1e1f22] border border-[#383a40] text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
+                  >
+                    {characters.length === 0 ? (
+                      <option value="">No saved characters</option>
+                    ) : (
+                      characters.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))
+                    )}
+                  </select>
+
                   <input
                     type="text"
                     maxLength={80}
                     value={characterDisplayName}
                     onChange={(e) => setCharacterDisplayName(e.target.value)}
-                    placeholder={selectedCharacter?.name || 'Character name'}
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-indigo-500"
+                    placeholder={`Name override (${selectedCharacter?.name || 'optional'})`}
+                    className="px-2.5 py-1.5 rounded-md bg-[#1e1f22] border border-[#383a40] text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
                   />
-                </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                    Avatar URL Override{' '}
-                    <span className="text-slate-500 font-normal">(optional https://)</span>
-                  </label>
                   <input
                     type="url"
                     maxLength={1024}
                     value={characterAvatarOverride}
                     onChange={(e) => setCharacterAvatarOverride(e.target.value)}
-                    placeholder="Leave blank to use saved portrait"
-                    className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-indigo-500"
+                    placeholder="Avatar URL override (optional https://)"
+                    className="px-2.5 py-1.5 rounded-md bg-[#1e1f22] border border-[#383a40] text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
-              </div>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Bot Display Name <span className="text-red-400">*</span>
-                </label>
-                <input
-                  type="text"
-                  maxLength={80}
-                  value={customName}
-                  onChange={(e) => setCustomName(e.target.value)}
-                  placeholder="e.g. System Announcer"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-indigo-500"
-                />
-              </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <input
+                    type="text"
+                    maxLength={80}
+                    value={customName}
+                    onChange={(e) => setCustomName(e.target.value)}
+                    placeholder="Bot display name (required)"
+                    className="px-2.5 py-1.5 rounded-md bg-[#1e1f22] border border-[#383a40] text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
 
-              <div>
-                <label className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Avatar Image URL{' '}
-                  <span className="text-slate-500 font-normal">(https:// link)</span>
-                </label>
-                <input
-                  type="url"
-                  maxLength={1024}
-                  value={customAvatarUrl}
-                  onChange={(e) => setCustomAvatarUrl(e.target.value)}
-                  placeholder="https://example.com/avatar.png"
-                  className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-indigo-500"
-                />
-              </div>
+                  <input
+                    type="url"
+                    maxLength={1024}
+                    value={customAvatarUrl}
+                    onChange={(e) => setCustomAvatarUrl(e.target.value)}
+                    placeholder="Avatar image URL (https://...)"
+                    className="px-2.5 py-1.5 rounded-md bg-[#1e1f22] border border-[#383a40] text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+                  />
+                </div>
+              )}
             </div>
           )}
 
-          {/* Message Content */}
-          <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label className="text-xs font-medium text-slate-300">
-                Message
-              </label>
-              <span
-                className={`text-[11px] font-mono ${
-                  content.length > 1900 ? 'text-amber-400' : 'text-slate-500'
-                }`}
-              >
-                {content.length} / 2,000
-              </span>
+          {/* Discord Chat Input Bar */}
+          <div className="flex items-end gap-2.5 bg-[#383a40] rounded-lg px-3 py-2 border border-transparent focus-within:border-indigo-500/70">
+            <div className="shrink-0 mb-0.5">
+              {effectivePreviewAvatar ? (
+                <img
+                  src={effectivePreviewAvatar}
+                  alt={effectivePreviewName}
+                  referrerPolicy="no-referrer"
+                  className="w-7 h-7 rounded-full object-cover bg-[#2b2d31]"
+                />
+              ) : (
+                <CharacterAvatar
+                  name={effectivePreviewName}
+                  avatarUrl={null}
+                  size="sm"
+                />
+              )}
             </div>
+
             <textarea
-              rows={5}
+              ref={composerRef}
+              rows={Math.min(5, Math.max(1, content.split('\n').length))}
               maxLength={2000}
               value={content}
               onChange={(e) => setContent(e.target.value)}
               onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                  void handleSend(e);
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  void submitMessage();
                 }
               }}
-              placeholder="Write the message to post in Discord... (Ctrl/Cmd + Enter to send)"
-              className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950 border border-slate-800 text-sm text-slate-100 placeholder:text-slate-600 focus:outline-none focus:border-indigo-500 resize-y"
+              placeholder={`Message #${selectedChannel?.name || 'channel'} as ${effectivePreviewName} (Enter to send, Shift+Enter for new line)`}
+              className="flex-1 bg-transparent text-sm text-[#dbdee1] placeholder:text-[#949ba4] focus:outline-none resize-none max-h-36 py-1"
             />
-          </div>
 
-          {/* Reply Blocking Toggle (ON by default) */}
-          <div className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-slate-950 border border-slate-800">
-            <div className="space-y-0.5">
-              <div className="text-xs font-medium text-slate-200">
-                Don&apos;t send replies to AI
-              </div>
-              <p className="text-[11px] text-slate-400">
-                {muteReplies
-                  ? 'On: users replying to this message in Discord will not trigger an AI reply.'
-                  : mode === 'character' && selectedCharacter
-                    ? `Off: users replying to this message will trigger ${selectedCharacter.name} AI to respond.`
-                    : 'Off: replies matching a character name may trigger an AI response.'}
-              </p>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={muteReplies}
-              aria-label="Don't send replies to AI"
-              onClick={() => setMuteReplies((v) => !v)}
-              className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors ${
-                muteReplies
-                  ? 'bg-indigo-600 border-indigo-500'
-                  : 'bg-slate-800 border-slate-700'
-              }`}
-            >
+            <div className="flex items-center gap-2 shrink-0 mb-0.5">
               <span
-                className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
-                  muteReplies ? 'translate-x-6' : 'translate-x-1'
+                className={`text-[11px] font-mono ${
+                  content.length > 1850 ? 'text-amber-400' : 'text-[#949ba4]'
                 }`}
-              />
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between gap-3 pt-1">
-            <span className="text-xs text-slate-500">
-              Supports Discord markdown &amp; user/role mentions.
-            </span>
-            <button
-              type="submit"
-              disabled={sending || !channelId || !content.trim()}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-sm font-medium text-white transition-colors"
-            >
-              <Send className="w-4 h-4" />
-              {sending ? 'Sending...' : 'Send to Discord'}
-            </button>
+              >
+                {content.length}/2000
+              </span>
+              <button
+                type="submit"
+                disabled={sending || !channelId || !content.trim()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium text-white transition-colors"
+              >
+                <Send className="w-3.5 h-3.5" />
+                {sending ? 'Sending' : 'Send'}
+              </button>
+            </div>
           </div>
         </form>
-
-        {/* Live Discord Preview & Recent History */}
-        <div className="lg:col-span-5 space-y-6">
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                Discord Preview
-              </span>
-              {selectedChannel && (
-                <span className="inline-flex items-center gap-1 text-xs text-slate-400 font-mono">
-                  <Hash className="w-3 h-3" />
-                  {selectedChannel.name}
-                </span>
-              )}
-            </div>
-
-            <div className="rounded-lg bg-[#313338] border border-slate-800 p-4 flex items-start gap-3">
-              <div className="shrink-0">
-                {effectivePreviewAvatar ? (
-                  <img
-                    src={effectivePreviewAvatar}
-                    alt={`${effectivePreviewName} preview`}
-                    referrerPolicy="no-referrer"
-                    className="w-10 h-10 rounded-full object-cover bg-slate-700"
-                  />
-                ) : (
-                  <CharacterAvatar
-                    name={effectivePreviewName}
-                    avatarUrl={null}
-                    size="md"
-                  />
-                )}
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-sm font-semibold text-white truncate">
-                    {effectivePreviewName}
-                  </span>
-                  <span className="px-1.5 py-0.5 rounded bg-[#5865F2] text-[10px] font-semibold uppercase tracking-wide text-white leading-none">
-                    APP
-                  </span>
-                  <span className="text-[11px] text-slate-400 ml-0.5">
-                    Today at {new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </div>
-                <p className="mt-1 text-sm text-slate-200 whitespace-pre-wrap break-words">
-                  {content.trim() || 'Your message preview will appear here...'}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
-            <div className="flex items-center justify-between">
-              <h3 className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                Sent This Session
-              </h3>
-              <span className="text-xs text-slate-500">{history.length}</span>
-            </div>
-
-            {history.length === 0 ? (
-              <p className="text-xs text-slate-500 py-4 text-center">
-                Messages you send from this page will appear here for quick reuse.
-              </p>
-            ) : (
-              <div className="space-y-2.5 max-h-80 overflow-y-auto pr-1">
-                {history.map((item) => (
-                  <div
-                    key={item.id}
-                    className="p-3 rounded-lg bg-slate-950 border border-slate-800/80 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-medium text-slate-200 truncate">
-                        {item.username}{' '}
-                        <span className="text-slate-500 font-normal">
-                          in #{item.channelName}
-                        </span>
-                      </span>
-                      <span className="text-[11px] text-slate-500 shrink-0">
-                        {item.sentAt}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-300 line-clamp-3 whitespace-pre-wrap break-words">
-                      {item.content}
-                    </p>
-                    <div className="flex items-center justify-between pt-1">
-                      <span className="text-[11px] text-slate-500 font-mono">
-                        {item.muteReplies
-                          ? 'AI replies muted'
-                          : item.linkedCharacterName
-                            ? `Reply-linked: ${item.linkedCharacterName}`
-                            : 'One-off webhook'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setContent(item.content)}
-                        className="text-[11px] text-indigo-400 hover:text-indigo-300 font-medium"
-                      >
-                        Load into box
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+      </section>
     </div>
   );
 }

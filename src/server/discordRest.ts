@@ -395,6 +395,185 @@ export async function listGuildTextChannels(
   }
 }
 
+export interface DiscordChannelMessageItem {
+  id: string;
+  content: string;
+  timestamp: string;
+  authorId: string;
+  authorName: string;
+  authorUsername: string;
+  authorAvatarUrl: string | null;
+  isBot: boolean;
+  isWebhook: boolean;
+  replyTo: {
+    id: string;
+    authorName: string;
+    content: string;
+  } | null;
+  attachments: Array<{
+    id: string;
+    filename: string;
+    url: string;
+    isImage: boolean;
+  }>;
+}
+
+interface RawDiscordMessage {
+  id: string;
+  content?: string;
+  timestamp: string;
+  webhook_id?: string | null;
+  author?: {
+    id: string;
+    username?: string;
+    global_name?: string | null;
+    avatar?: string | null;
+    bot?: boolean;
+  };
+  mentions?: Array<{
+    id: string;
+    username?: string;
+    global_name?: string | null;
+  }>;
+  attachments?: Array<{
+    id: string;
+    filename?: string;
+    url?: string;
+    content_type?: string;
+  }>;
+  embeds?: Array<{
+    title?: string;
+    description?: string;
+  }>;
+  referenced_message?: {
+    id: string;
+    content?: string;
+    author?: {
+      username?: string;
+      global_name?: string | null;
+    };
+  } | null;
+}
+
+function formatDiscordAuthorAvatar(author?: RawDiscordMessage['author']): string | null {
+  if (!author?.id || !author.avatar) return null;
+  if (!/^\d{15,25}$/.test(author.id) || !/^[a-zA-Z0-9_-]+$/.test(author.avatar)) {
+    return null;
+  }
+  const ext = author.avatar.startsWith('a_') ? 'gif' : 'png';
+  return `https://cdn.discordapp.com/avatars/${author.id}/${author.avatar}.${ext}?size=64`;
+}
+
+function resolveDiscordMentions(
+  content: string,
+  mentions?: RawDiscordMessage['mentions']
+): string {
+  if (!content || !mentions || mentions.length === 0) return content;
+  let result = content;
+  for (const m of mentions) {
+    if (!m?.id) continue;
+    const label = (m.global_name || m.username || '').trim();
+    if (!label) continue;
+    result = result.replaceAll(`<@${m.id}>`, `@${label}`).replaceAll(`<@!${m.id}>`, `@${label}`);
+  }
+  return result;
+}
+
+export async function listChannelMessages(params: {
+  channelId: string;
+  botToken: string;
+  limit?: number;
+  before?: string | null;
+}): Promise<
+  | {
+      ok: true;
+      messages: DiscordChannelMessageItem[];
+      hasMore: boolean;
+      oldestId: string | null;
+      newestId: string | null;
+    }
+  | { ok: false; error: string }
+> {
+  const safeLimit = Math.max(1, Math.min(100, Math.round(params.limit ?? 100)));
+  const qs = new URLSearchParams({ limit: String(safeLimit) });
+  if (params.before && /^\d{15,25}$/.test(params.before)) {
+    qs.set('before', params.before);
+  }
+
+  try {
+    const raw = await discordFetch<RawDiscordMessage[]>(
+      `/channels/${params.channelId}/messages?${qs.toString()}`,
+      params.botToken,
+      { method: 'GET' }
+    );
+
+    const list = Array.isArray(raw) ? raw : [];
+    const chronological = [...list].reverse().map((m): DiscordChannelMessageItem => {
+      const authorName =
+        (m.author?.global_name || m.author?.username || 'Unknown').trim() || 'Unknown';
+      const authorUsername = (m.author?.username || authorName).trim();
+      let text = resolveDiscordMentions(m.content || '', m.mentions);
+      if (!text.trim() && Array.isArray(m.embeds) && m.embeds.length > 0) {
+        const firstEmbed = m.embeds[0];
+        const summary = [firstEmbed.title, firstEmbed.description].filter(Boolean).join(' — ');
+        if (summary) text = `[Embed] ${summary.slice(0, 300)}`;
+      }
+
+      const attachments = (m.attachments ?? [])
+        .filter((a) => typeof a.url === 'string' && /^https:\/\//i.test(a.url))
+        .map((a) => {
+          const url = a.url!;
+          const isImage =
+            Boolean(a.content_type?.startsWith('image/')) ||
+            /\.(png|jpe?g|gif|webp)(\?|$)/i.test(url);
+          return {
+            id: a.id,
+            filename: a.filename || 'attachment',
+            url,
+            isImage,
+          };
+        });
+
+      const ref = m.referenced_message;
+      const replyTo = ref?.id
+        ? {
+            id: ref.id,
+            authorName:
+              (ref.author?.global_name || ref.author?.username || 'User').trim() || 'User',
+            content: (ref.content || '').replace(/\s+/g, ' ').slice(0, 120),
+          }
+        : null;
+
+      return {
+        id: m.id,
+        content: text,
+        timestamp: m.timestamp,
+        authorId: m.author?.id || '',
+        authorName,
+        authorUsername,
+        authorAvatarUrl: formatDiscordAuthorAvatar(m.author),
+        isBot: Boolean(m.author?.bot || m.webhook_id),
+        isWebhook: Boolean(m.webhook_id),
+        replyTo,
+        attachments,
+      };
+    });
+
+    return {
+      ok: true,
+      messages: chronological,
+      hasMore: list.length >= safeLimit,
+      oldestId: chronological[0]?.id ?? null,
+      newestId: chronological[chronological.length - 1]?.id ?? null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: (err as Error).message || 'Could not load channel messages from Discord.',
+    };
+  }
+}
+
 export async function createMentionableCharacterRole(params: {
   guildId: string;
   name: string;

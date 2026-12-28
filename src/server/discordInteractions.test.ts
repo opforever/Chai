@@ -2128,6 +2128,127 @@ test('POST /api/discord/send-message sends custom name/avatar and saved characte
   }
 });
 
+test('GET /api/discord/channels/:channelId/messages fetches 100 latest messages and paginates older messages via before cursor', async () => {
+  const http = await import('node:http');
+  const { createApiApp } = await import('./app');
+  const { issueSessionToken } = await import('./auth');
+
+  const origFetch = globalThis.fetch;
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token-history';
+
+  const discordUrls: string[] = [];
+  (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ) => {
+    const url = String(input);
+    if (url.includes('/channels/1507434278290587809/messages')) {
+      discordUrls.push(url);
+      if (url.includes('before=')) {
+        // Older page with 2 remaining messages -> hasMore should be false
+        return new Response(
+          JSON.stringify([
+            {
+              id: '100000000000000099',
+              content: 'Older message 2',
+              timestamp: '2026-12-28T04:00:00.000Z',
+              author: { id: '200000000000000001', username: 'opforever', global_name: 'husSON' },
+            },
+            {
+              id: '100000000000000001',
+              content: 'Very first message',
+              timestamp: '2026-12-28T03:59:00.000Z',
+              author: { id: '200000000000000002', username: 'friend' },
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // Initial 100 newest messages (returned newest-first by Discord)
+      const batch = Array.from({ length: 100 }, (_, i) => {
+        const seq = 200 - i;
+        return {
+          id: `100000000000000${String(seq).padStart(3, '0')}`,
+          content: `Message #${seq}`,
+          timestamp: '2026-12-28T04:30:00.000Z',
+          author: { id: '200000000000000001', username: 'opforever', global_name: 'husSON' },
+        };
+      });
+      return new Response(JSON.stringify(batch), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  const app = createApiApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address() as { port: number };
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  const { token } = issueSessionToken();
+
+  try {
+    const unauth = await origFetch(`${baseUrl}/api/discord/channels/1507434278290587809/messages`);
+    assert.equal(unauth.status, 401);
+
+    const badChannel = await origFetch(`${baseUrl}/api/discord/channels/not-a-snowflake/messages`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(badChannel.status, 400);
+
+    // 1. Fetch latest 100 messages
+    const page1Res = await origFetch(
+      `${baseUrl}/api/discord/channels/1507434278290587809/messages?limit=100`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    assert.equal(page1Res.status, 200);
+    const page1 = (await page1Res.json()) as {
+      ok: boolean;
+      messages: Array<{ id: string; content: string; authorName: string }>;
+      hasMore: boolean;
+      oldestId: string;
+      newestId: string;
+    };
+    assert.equal(page1.ok, true);
+    assert.equal(page1.messages.length, 100);
+    assert.equal(page1.hasMore, true);
+    // Chronological: oldest first, newest last
+    assert.equal(page1.messages[0].content, 'Message #101');
+    assert.equal(page1.messages[99].content, 'Message #200');
+    assert.equal(page1.oldestId, '100000000000000101');
+    assert.equal(page1.newestId, '100000000000000200');
+    assert.match(discordUrls[0], /limit=100$/);
+
+    // 2. Scroll up to load older messages before oldestId
+    const page2Res = await origFetch(
+      `${baseUrl}/api/discord/channels/1507434278290587809/messages?limit=100&before=${page1.oldestId}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    assert.equal(page2Res.status, 200);
+    const page2 = (await page2Res.json()) as {
+      ok: boolean;
+      messages: Array<{ id: string; content: string }>;
+      hasMore: boolean;
+    };
+    assert.equal(page2.ok, true);
+    assert.equal(page2.messages.length, 2);
+    assert.equal(page2.hasMore, false);
+    assert.equal(page2.messages[0].content, 'Very first message');
+    assert.equal(page2.messages[1].content, 'Older message 2');
+    assert.match(discordUrls[1], /before=100000000000000101/);
+  } finally {
+    server.close();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+  }
+});
+
+
 
 
 

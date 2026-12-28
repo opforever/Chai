@@ -365,18 +365,26 @@ export default function App() {
           </button>
         </header>
 
-        <main className="flex-1 p-6 max-w-7xl w-full mx-auto">
+        <main
+          className={
+            activeTab === 'sender'
+              ? 'flex-1 min-h-0 flex flex-col w-full'
+              : 'flex-1 p-6 max-w-7xl w-full mx-auto'
+          }
+        >
           {error && (
             <div
               role="alert"
-              className="mb-6 px-4 py-3 rounded-lg bg-red-950/60 border border-red-800/70 text-sm text-red-200"
+              className={`${activeTab === 'sender' ? 'mx-4 mt-3 mb-1' : 'mb-6'} px-4 py-3 rounded-lg bg-red-950/60 border border-red-800/70 text-sm text-red-200`}
             >
               {error}
             </div>
           )}
 
           {notice && (
-            <div className="mb-6 px-4 py-3 rounded-lg bg-indigo-950/60 border border-indigo-700/60 text-sm text-indigo-100 flex items-center justify-between gap-3">
+            <div
+              className={`${activeTab === 'sender' ? 'mx-4 mt-3 mb-1' : 'mb-6'} px-4 py-3 rounded-lg bg-indigo-950/60 border border-indigo-700/60 text-sm text-indigo-100 flex items-center justify-between gap-3`}
+            >
               <span>{notice}</span>
               <button
                 type="button"
