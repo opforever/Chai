@@ -783,12 +783,17 @@ async function readMutedReplyIds(): Promise<string[]> {
   return mutedReplyCache ? Array.from(mutedReplyCache.ids) : [];
 }
 
-export async function markMessageRepliesMuted(discordMessageId: string): Promise<void> {
-  const cleanId = discordMessageId.trim();
-  if (!cleanId) return;
+export async function markMessageRepliesMuted(
+  discordMessageIds: string | string[]
+): Promise<void> {
+  const incoming = (Array.isArray(discordMessageIds) ? discordMessageIds : [discordMessageIds])
+    .map((id) => id.trim())
+    .filter(Boolean);
+  if (incoming.length === 0) return;
 
   const existing = await readMutedReplyIds();
-  const nextIds = [cleanId, ...existing.filter((id) => id !== cleanId)].slice(
+  const incomingSet = new Set(incoming);
+  const nextIds = [...incoming, ...existing.filter((id) => !incomingSet.has(id))].slice(
     0,
     MAX_MUTED_REPLY_IDS
   );

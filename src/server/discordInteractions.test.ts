@@ -2306,6 +2306,198 @@ test('37. Low-egress routing: listCharacterRefs and getCharacterAvatarRecord omi
   }
 });
 
+test('38. GET /api/discord/members and POST /api/discord/broadcast send mentions across all or selected channels by all characters', async () => {
+  const { createApiApp } = await import('./app');
+  const { issueSessionToken } = await import('./auth');
+  const { createCharacter, deleteCharacter, isMessageRepliesMuted } = await import('./db');
+
+  const origFetch = globalThis.fetch;
+  const origBotToken = process.env.DISCORD_BOT_TOKEN;
+  process.env.DISCORD_BOT_TOKEN = 'test-bot-token-broadcast';
+
+  const charOne = await createCharacter({
+    name: 'BroadcastOne',
+    avatar_url: 'https://cdn.discordapp.com/embed/avatars/1.png',
+    personality_traits: ['bold'],
+    gender: 'Other',
+    appearance: 'Blue jacket',
+    backstory: 'First test broadcaster',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: '140000000000000777',
+  });
+  const charTwo = await createCharacter({
+    name: 'BroadcastTwo',
+    avatar_url: 'https://cdn.discordapp.com/embed/avatars/2.png',
+    personality_traits: ['witty'],
+    gender: 'Other',
+    appearance: 'Red scarf',
+    backstory: 'Second test broadcaster',
+    answer_length: 'short',
+    nsfw_enabled: false,
+    guild_id: '140000000000000777',
+  });
+
+  const postedMessages: Array<{ channelOrHook: string; username: string; content: string }> = [];
+  let seqId = 1;
+
+  (globalThis as unknown as { fetch: unknown }).fetch = async (
+    input: RequestInfo | URL,
+    init?: RequestInit
+  ) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const method = (init?.method || 'GET').toUpperCase();
+
+    if (url.includes('/guilds/140000000000000777/members')) {
+      return new Response(
+        JSON.stringify([
+          {
+            nick: 'husSON',
+            user: { id: '222000000000000001', username: 'husson', global_name: 'husSON', bot: false },
+          },
+          {
+            user: { id: '222000000000000002', username: 'helperbot', bot: true },
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+
+    if (url.includes('/guilds/140000000000000777/channels')) {
+      return new Response(
+        JSON.stringify([
+          { id: '333000000000000001', name: 'general', type: 0, position: 0 },
+          { id: '333000000000000002', name: 'memes', type: 0, position: 1 },
+        ]),
+        { status: 200 }
+      );
+    }
+
+    if (url.includes('/webhooks') && !url.includes('?wait=true')) {
+      const chMatch = url.match(/channels\/(\d+)\/webhooks/);
+      const chId = chMatch?.[1] || 'unknown';
+      if (method === 'GET') {
+        return new Response(
+          JSON.stringify([{ id: `wh-${chId}`, token: `tok-${chId}`, name: 'HarborCord Personas' }]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ id: `wh-${chId}`, token: `tok-${chId}` }), { status: 200 });
+    }
+
+    if (url.includes('/webhooks/') && url.includes('?wait=true')) {
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        username?: string;
+        content?: string;
+      };
+      const id = `bc-msg-${seqId++}`;
+      postedMessages.push({
+        channelOrHook: url,
+        username: body.username || '',
+        content: body.content || '',
+      });
+      return new Response(JSON.stringify({ id }), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({}), { status: 200 });
+  };
+
+  const app = createApiApp();
+  const server = await new Promise<import('node:http').Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+
+  try {
+    const addr = server.address() as import('node:net').AddressInfo;
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const token = issueSessionToken().token;
+
+    // 1. Auth required
+    const unauth = await origFetch(`${baseUrl}/api/discord/broadcast`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ allChannels: true, allCharacters: true, content: 'hi' }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // 2. Members endpoint lists guild members cleanly
+    const memRes = await origFetch(
+      `${baseUrl}/api/discord/members?guildId=140000000000000777`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    assert.equal(memRes.status, 200);
+    const memJson = (await memRes.json()) as {
+      ok: boolean;
+      members: Array<{ id: string; displayName: string; isBot: boolean }>;
+    };
+    assert.equal(memJson.ok, true);
+    assert.equal(memJson.members.length, 2);
+    assert.equal(memJson.members[0].displayName, 'husSON');
+
+    // 3. All channels + selected/all characters + mentionUserId + message
+    const bcRes = await origFetch(`${baseUrl}/api/discord/broadcast`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        guildId: '140000000000000777',
+        allChannels: true,
+        characterIds: [charOne.id, charTwo.id],
+        mentionUserId: '222000000000000001',
+        content: 'wake up!',
+      }),
+    });
+    assert.equal(bcRes.status, 200);
+    const bcJson = (await bcRes.json()) as {
+      ok: boolean;
+      sentCount: number;
+      muteReplies: boolean;
+      results: Array<{ messageId: string; channelId: string; username: string }>;
+    };
+    assert.equal(bcJson.ok, true);
+    assert.equal(bcJson.sentCount, 4); // 2 characters × 2 channels
+    assert.equal(bcJson.muteReplies, true);
+    assert.equal(postedMessages.length, 4);
+    for (const m of postedMessages) {
+      assert.equal(m.content, '<@222000000000000001> wake up!');
+    }
+    for (const r of bcJson.results) {
+      assert.equal(await isMessageRepliesMuted(r.messageId), true);
+    }
+
+    // 4. Mention-only in a selected single channel with empty content
+    postedMessages.length = 0;
+    const pingRes = await origFetch(`${baseUrl}/api/discord/broadcast`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        guildId: '140000000000000777',
+        channelIds: ['333000000000000001'],
+        characterIds: [charOne.id],
+        mentionUserId: '222000000000000001',
+        content: '',
+      }),
+    });
+    assert.equal(pingRes.status, 200);
+    const pingJson = (await pingRes.json()) as { ok: boolean; sentCount: number };
+    assert.equal(pingJson.ok, true);
+    assert.equal(pingJson.sentCount, 1);
+    assert.equal(postedMessages[0].content, '<@222000000000000001>');
+  } finally {
+    server.close();
+    (globalThis as unknown as { fetch: unknown }).fetch = origFetch;
+    if (origBotToken === undefined) delete process.env.DISCORD_BOT_TOKEN;
+    else process.env.DISCORD_BOT_TOKEN = origBotToken;
+    await deleteCharacter(charOne.id);
+    await deleteCharacter(charTwo.id);
+  }
+});
+
 
 
 

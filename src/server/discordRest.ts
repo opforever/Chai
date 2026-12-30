@@ -395,6 +395,78 @@ export async function listGuildTextChannels(
   }
 }
 
+export interface DiscordGuildMemberSummary {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  isBot: boolean;
+}
+
+export async function listGuildMembers(params: {
+  guildId: string;
+  botToken: string;
+  query?: string;
+  limit?: number;
+}): Promise<{
+  ok: boolean;
+  members: DiscordGuildMemberSummary[];
+  intentRestricted?: boolean;
+  error?: string;
+}> {
+  const safeLimit = Math.max(1, Math.min(100, Math.round(params.limit ?? 100)));
+  const cleanQuery = (params.query || '').trim();
+  const path = cleanQuery
+    ? `/guilds/${params.guildId}/members/search?query=${encodeURIComponent(cleanQuery)}&limit=${Math.min(50, safeLimit)}`
+    : `/guilds/${params.guildId}/members?limit=${safeLimit}`;
+
+  try {
+    const raw = await discordFetch<
+      Array<{
+        nick?: string | null;
+        user?: {
+          id: string;
+          username?: string;
+          global_name?: string | null;
+          avatar?: string | null;
+          bot?: boolean;
+        };
+      }>
+    >(path, params.botToken, { method: 'GET' });
+
+    const members: DiscordGuildMemberSummary[] = [];
+    for (const entry of raw ?? []) {
+      const u = entry.user;
+      if (!u?.id) continue;
+      const username = (u.username || u.id).trim();
+      const displayName = (entry.nick || u.global_name || username).trim();
+      members.push({
+        id: u.id,
+        username,
+        displayName,
+        avatarUrl: formatDiscordAuthorAvatar(u),
+        isBot: Boolean(u.bot),
+      });
+    }
+
+    members.sort((a, b) => {
+      if (a.isBot !== b.isBot) return a.isBot ? 1 : -1;
+      return a.displayName.localeCompare(b.displayName);
+    });
+
+    return { ok: true, members };
+  } catch (err) {
+    const msg = (err as Error).message || 'Could not list server members.';
+    const intentRestricted = /403|50001|Missing Access|401/i.test(msg);
+    return {
+      ok: false,
+      members: [],
+      intentRestricted,
+      error: msg,
+    };
+  }
+}
+
 export interface DiscordChannelMessageItem {
   id: string;
   content: string;

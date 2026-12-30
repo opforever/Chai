@@ -59,6 +59,7 @@ import {
   ensureMentionableCharacterRole,
   listBotGuilds,
   listChannelMessages,
+  listGuildMembers,
   listGuildTextChannels,
   registerSlashCommands,
   sendChannelReplyMessage,
@@ -422,6 +423,36 @@ export function createApiApp() {
     res.json({ configured: true, guildId: requestedGuild, channels });
   });
 
+  app.get('/api/discord/members', requireWebAdminAuth, async (req: Request, res: Response) => {
+    const botToken = (process.env.DISCORD_BOT_TOKEN || '').trim();
+    if (!botToken) {
+      res.json({ configured: false, members: [] });
+      return;
+    }
+
+    const requestedGuild =
+      typeof req.query.guildId === 'string' && req.query.guildId.trim()
+        ? req.query.guildId.trim()
+        : await resolveDefaultDiscordGuildId(botToken);
+    if (!requestedGuild || !/^\d{15,25}$/.test(requestedGuild)) {
+      res.json({ configured: true, members: [] });
+      return;
+    }
+
+    const query = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 40) : '';
+    const result = await listGuildMembers({
+      guildId: requestedGuild,
+      botToken,
+      query,
+      limit: 100,
+    });
+    res.json({
+      configured: true,
+      guildId: requestedGuild,
+      ...result,
+    });
+  });
+
   app.get(
     '/api/discord/channels/:channelId/messages',
     requireWebAdminAuth,
@@ -608,6 +639,293 @@ export function createApiApp() {
         username,
         muteReplies,
         linkedCharacterId: linkToCharacter ? character!.id : null,
+      });
+    } catch (err) {
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  app.post('/api/discord/broadcast', requireWebAdminAuth, async (req: Request, res: Response) => {
+    try {
+      const botToken = (process.env.DISCORD_BOT_TOKEN || '').trim();
+      if (!botToken) {
+        res.status(503).json({
+          error: 'DISCORD_BOT_TOKEN is not configured on the server.',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawGuildId = typeof body.guildId === 'string' ? body.guildId.trim() : '';
+      if (rawGuildId && !/^\d{15,25}$/.test(rawGuildId)) {
+        res.status(400).json({ error: 'Invalid Discord server ID.' });
+        return;
+      }
+      const guildId = rawGuildId || (await resolveDefaultDiscordGuildId(botToken));
+
+      const rawMentionUserId =
+        typeof body.mentionUserId === 'string' ? body.mentionUserId.trim() : '';
+      if (rawMentionUserId && !/^\d{15,25}$/.test(rawMentionUserId)) {
+        res.status(400).json({ error: 'Mention user ID must be a valid Discord user ID.' });
+        return;
+      }
+
+      const rawContent = typeof body.content === 'string' ? body.content : '';
+      let finalContent = rawContent.trim();
+      if (rawMentionUserId) {
+        const mentionTag = `<@${rawMentionUserId}>`;
+        const alreadyMentions =
+          finalContent.includes(mentionTag) || finalContent.includes(`<@!${rawMentionUserId}>`);
+        if (!alreadyMentions) {
+          finalContent = finalContent ? `${mentionTag} ${finalContent}` : mentionTag;
+        }
+      }
+
+      if (!finalContent) {
+        res.status(400).json({
+          error: 'Enter a message or select a user to mention.',
+        });
+        return;
+      }
+      if (finalContent.length > 2000) {
+        res.status(400).json({
+          error: 'Discord messages cannot exceed 2,000 characters.',
+        });
+        return;
+      }
+
+      // Resolve target channels (explicit list OR all text channels in server)
+      let targetChannelIds: string[] = [];
+      if (body.allChannels === true) {
+        if (!guildId) {
+          res.status(400).json({ error: 'Select a Discord server to broadcast to all channels.' });
+          return;
+        }
+        const serverChannels = await listGuildTextChannels(guildId, botToken);
+        targetChannelIds = serverChannels.map((c) => c.id);
+      } else if (Array.isArray(body.channelIds)) {
+        const seen = new Set<string>();
+        for (const item of body.channelIds) {
+          const cid = typeof item === 'string' ? item.trim() : '';
+          if (!/^\d{15,25}$/.test(cid)) {
+            res.status(400).json({ error: 'All target channel IDs must be valid Discord channel IDs.' });
+            return;
+          }
+          if (!seen.has(cid)) {
+            seen.add(cid);
+            targetChannelIds.push(cid);
+          }
+        }
+      }
+
+      if (targetChannelIds.length === 0) {
+        res.status(400).json({ error: 'Select at least one Discord channel to send to.' });
+        return;
+      }
+
+      // Resolve target senders (All Characters, chosen Character IDs, single character, or custom persona)
+      interface BroadcastSender {
+        characterId: string | null;
+        username: string;
+        avatarUrl: string | null;
+        avatarVersion: string | null;
+      }
+      const targetSenders: BroadcastSender[] = [];
+
+      if (body.allCharacters === true || (Array.isArray(body.characterIds) && body.characterIds.length > 0)) {
+        const allChars = await listCharacters(guildId);
+        if (body.allCharacters === true) {
+          for (const ch of allChars) {
+            targetSenders.push({
+              characterId: ch.id,
+              username: ch.name.slice(0, 80),
+              avatarUrl: ch.avatar_url,
+              avatarVersion: ch.updated_at,
+            });
+          }
+        } else {
+          const byId = new Map(allChars.map((c) => [c.id, c]));
+          const seenCharIds = new Set<string>();
+          for (const rawId of body.characterIds as unknown[]) {
+            const cid = typeof rawId === 'string' ? rawId.trim() : '';
+            if (!cid || seenCharIds.has(cid)) continue;
+            seenCharIds.add(cid);
+            const found = byId.get(cid) ?? (await getCharacter(cid));
+            if (!found) {
+              res.status(404).json({ error: `Character ${cid} was not found.` });
+              return;
+            }
+            targetSenders.push({
+              characterId: found.id,
+              username: found.name.slice(0, 80),
+              avatarUrl: found.avatar_url,
+              avatarVersion: found.updated_at,
+            });
+          }
+        }
+
+        if (targetSenders.length === 0) {
+          res.status(400).json({ error: 'No saved characters found for this server.' });
+          return;
+        }
+      } else {
+        const singleCharId =
+          typeof body.characterId === 'string' && body.characterId.trim()
+            ? body.characterId.trim()
+            : null;
+        const character = singleCharId ? await getCharacter(singleCharId) : null;
+        if (singleCharId && !character) {
+          res.status(404).json({ error: 'Selected character was not found.' });
+          return;
+        }
+
+        const requestedUsername =
+          typeof body.username === 'string' ? body.username.trim().slice(0, 80) : '';
+        const username = requestedUsername || (character ? character.name.slice(0, 80) : '');
+        if (!username) {
+          res.status(400).json({ error: 'Enter a display name for the bot message.' });
+          return;
+        }
+
+        const rawAvatar =
+          typeof body.avatarUrl === 'string' ? body.avatarUrl.trim() : '';
+        let effectiveAvatarUrl: string | null = null;
+        let avatarCharId: string | null = character ? character.id : null;
+        let avatarVersion: string | null = character ? character.updated_at : null;
+
+        if (!rawAvatar) {
+          if (character && body.useCharacterAvatar !== false) {
+            effectiveAvatarUrl = character.avatar_url;
+          }
+        } else if (character && rawAvatar === (character.avatar_url || '').trim()) {
+          effectiveAvatarUrl = character.avatar_url;
+        } else if (/^data:image\//i.test(rawAvatar)) {
+          res.status(400).json({
+            error:
+              'Custom one-off avatars must use a public https:// image URL (or pick a saved character with an uploaded avatar).',
+          });
+          return;
+        } else {
+          const checked = validatePublicAvatarHttpUrl(rawAvatar);
+          if (!checked.ok) {
+            res.status(400).json({ error: checked.error });
+            return;
+          }
+          effectiveAvatarUrl = checked.url;
+          avatarCharId = null;
+          avatarVersion = null;
+        }
+
+        targetSenders.push({
+          characterId: avatarCharId,
+          username,
+          avatarUrl: effectiveAvatarUrl,
+          avatarVersion,
+        });
+      }
+
+      const totalPlanned = targetChannelIds.length * targetSenders.length;
+      const MAX_BROADCAST_DISPATCHES = 100;
+      if (totalPlanned > MAX_BROADCAST_DISPATCHES) {
+        res.status(400).json({
+          error: `Batch too large (${totalPlanned} messages: ${targetSenders.length} senders × ${targetChannelIds.length} channels). Keep broadcasts under ${MAX_BROADCAST_DISPATCHES} messages per send.`,
+        });
+        return;
+      }
+
+      const muteReplies =
+        typeof body.muteReplies === 'boolean'
+          ? body.muteReplies
+          : body.linkToCharacter === true
+            ? false
+            : true;
+
+      const sentResults: Array<{
+        channelId: string;
+        messageId: string;
+        username: string;
+        characterId: string | null;
+      }> = [];
+      const errors: Array<{ channelId: string; username: string; error: string }> = [];
+
+      // Process channels in bounded parallel batches (3 at a time), keeping sender order inside each channel
+      const CHANNEL_CONCURRENCY = 3;
+      for (let i = 0; i < targetChannelIds.length; i += CHANNEL_CONCURRENCY) {
+        const chunk = targetChannelIds.slice(i, i + CHANNEL_CONCURRENCY);
+        await Promise.all(
+          chunk.map(async (cid) => {
+            for (let sIdx = 0; sIdx < targetSenders.length; sIdx++) {
+              const sender = targetSenders[sIdx];
+              const linkToChar = Boolean(!muteReplies && sender.characterId);
+              const sent = await sendDiscordWebhookMessage({
+                channelId: cid,
+                guildId,
+                username: sender.username,
+                avatarUrl: sender.avatarUrl,
+                avatarVersion: sender.avatarVersion,
+                characterId: sender.characterId,
+                content: finalContent,
+                botToken,
+                recordForReplies: linkToChar,
+              });
+              if (sent.ok) {
+                sentResults.push({
+                  channelId: cid,
+                  messageId: sent.messageId,
+                  username: sender.username,
+                  characterId: sender.characterId,
+                });
+              } else {
+                errors.push({
+                  channelId: cid,
+                  username: sender.username,
+                  error: sent.error,
+                });
+              }
+              if (sIdx < targetSenders.length - 1) {
+                await new Promise((r) => setTimeout(r, 120));
+              }
+            }
+          })
+        );
+      }
+
+      if (muteReplies && sentResults.length > 0) {
+        await markMessageRepliesMuted(sentResults.map((r) => r.messageId));
+      }
+
+      await appendActivityLog({
+        level: sentResults.length === 0 ? 'warn' : 'info',
+        source: 'webhook',
+        title: `Broadcast sent ${sentResults.length}/${totalPlanned} messages`,
+        detail: `${targetSenders.length} sender(s) × ${targetChannelIds.length} channel(s): "${finalContent.slice(0, 120)}"${muteReplies ? ' [AI replies muted]' : ''}`,
+        channel_id: targetChannelIds.length === 1 ? targetChannelIds[0] : null,
+        character_name:
+          targetSenders.length === 1
+            ? targetSenders[0].username
+            : `${targetSenders.length} characters`,
+      });
+
+      if (sentResults.length === 0 && errors.length > 0) {
+        res.status(502).json({
+          ok: false,
+          error: errors[0].error,
+          totalAttempted: totalPlanned,
+          sentCount: 0,
+          failedCount: errors.length,
+          errors,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        totalAttempted: totalPlanned,
+        sentCount: sentResults.length,
+        failedCount: errors.length,
+        muteReplies,
+        results: sentResults,
+        errors,
       });
     } catch (err) {
       res.status(500).json({ error: (err as Error).message });

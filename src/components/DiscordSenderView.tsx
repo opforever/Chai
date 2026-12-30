@@ -9,17 +9,22 @@ import {
 import {
   ArrowDown,
   AtSign,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Hash,
+  Layers,
   PanelLeft,
   Quote,
   RefreshCw,
+  Search,
   Send,
   SlidersHorizontal,
   Sparkles,
   UserCog,
+  Users,
+  X,
 } from 'lucide-react';
 import type { AppSettings, Character } from '../core/types';
 import { apiFetch } from '../lib/apiClient';
@@ -62,7 +67,16 @@ interface DiscordSenderViewProps {
   settings: AppSettings | null;
 }
 
-type IdentityMode = 'character' | 'custom';
+type IdentityMode = 'character' | 'all_characters' | 'custom';
+type ChannelTargetScope = 'current' | 'all' | 'selected';
+
+interface GuildMemberOption {
+  id: string;
+  username: string;
+  displayName: string;
+  avatarUrl: string | null;
+  isBot: boolean;
+}
 
 function sanitizePreviewAvatar(raw: string | null | undefined): string | null {
   if (!raw) return null;
@@ -140,10 +154,20 @@ export function DiscordSenderView({
   const [selectedCharacterId, setSelectedCharacterId] = useState<string>(
     characters[0]?.id ?? ''
   );
+  const [excludedCharacterIds, setExcludedCharacterIds] = useState<string[]>([]);
   const [characterDisplayName, setCharacterDisplayName] = useState<string>('');
   const [characterAvatarOverride, setCharacterAvatarOverride] = useState<string>('');
   const [muteReplies, setMuteReplies] = useState<boolean>(true);
   const [identityExpanded, setIdentityExpanded] = useState<boolean>(true);
+
+  const [channelScope, setChannelScope] = useState<ChannelTargetScope>('current');
+  const [pickedChannelIds, setPickedChannelIds] = useState<string[]>([]);
+
+  const [guildMembers, setGuildMembers] = useState<GuildMemberOption[]>([]);
+  const [membersLoading, setMembersLoading] = useState(false);
+  const [mentionPickerOpen, setMentionPickerOpen] = useState(false);
+  const [memberSearch, setMemberSearch] = useState('');
+  const [mentionTarget, setMentionTarget] = useState<GuildMemberOption | null>(null);
 
   const [customName, setCustomName] = useState<string>('');
   const [customAvatarUrl, setCustomAvatarUrl] = useState<string>('');
@@ -162,6 +186,7 @@ export function DiscordSenderView({
 
   const feedContainerRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const mentionBoxRef = useRef<HTMLDivElement | null>(null);
   const pendingPrependScrollRef = useRef<{
     prevScrollHeight: number;
     prevScrollTop: number;
@@ -219,7 +244,44 @@ export function DiscordSenderView({
 
   useEffect(() => {
     void loadChannels(guildId);
+    setPickedChannelIds([]);
+    setMentionTarget(null);
   }, [guildId, loadChannels]);
+
+  const loadGuildMembers = useCallback(async (targetGuild: string) => {
+    if (!targetGuild) {
+      setGuildMembers([]);
+      return;
+    }
+    setMembersLoading(true);
+    try {
+      const res = await apiFetch(
+        `/api/discord/members?guildId=${encodeURIComponent(targetGuild)}`
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as { members?: GuildMemberOption[] };
+      setGuildMembers(Array.isArray(data.members) ? data.members : []);
+    } catch {
+      // Non-fatal; channel author fallback remains available
+    } finally {
+      setMembersLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGuildMembers(guildId);
+  }, [guildId, loadGuildMembers]);
+
+  useEffect(() => {
+    if (!mentionPickerOpen) return;
+    const handleOutside = (ev: MouseEvent) => {
+      if (mentionBoxRef.current && !mentionBoxRef.current.contains(ev.target as Node)) {
+        setMentionPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [mentionPickerOpen]);
 
   const loadLatestMessages = useCallback(
     async (
@@ -374,35 +436,111 @@ export function DiscordSenderView({
     }
   };
 
+  const serverCharacters = useMemo(
+    () =>
+      characters.filter((c) => !guildId || c.guild_id === guildId || c.guild_id === null),
+    [characters, guildId]
+  );
+
   const selectedCharacter = useMemo(
     () => characters.find((c) => c.id === selectedCharacterId) ?? null,
     [characters, selectedCharacterId]
   );
+
+  const activeAllCharacters = useMemo(() => {
+    const excluded = new Set(excludedCharacterIds);
+    return serverCharacters.filter((c) => !excluded.has(c.id));
+  }, [serverCharacters, excludedCharacterIds]);
 
   const selectedChannel = useMemo(
     () => channels.find((c) => c.id === channelId) ?? null,
     [channels, channelId]
   );
 
+  const targetChannelIds = useMemo(() => {
+    if (channelScope === 'all') return channels.map((c) => c.id);
+    if (channelScope === 'selected') {
+      const validIds = new Set(channels.map((c) => c.id));
+      return pickedChannelIds.filter((id) => validIds.has(id));
+    }
+    return channelId ? [channelId] : [];
+  }, [channelScope, channels, pickedChannelIds, channelId]);
+
+  const targetSenderCount = useMemo(() => {
+    if (mode === 'all_characters') return activeAllCharacters.length;
+    return 1;
+  }, [mode, activeAllCharacters.length]);
+
+  const totalPlannedDispatches = targetChannelIds.length * targetSenderCount;
+  const isBroadcastMode =
+    channelScope !== 'current' || mode === 'all_characters' || Boolean(mentionTarget);
+
+  const mergedMentionCandidates = useMemo(() => {
+    const byId = new Map<string, GuildMemberOption>();
+    for (const m of guildMembers) {
+      byId.set(m.id, m);
+    }
+    for (const msg of channelMessages) {
+      if (msg.isWebhook || !/^\d{15,25}$/.test(msg.authorId)) continue;
+      if (!byId.has(msg.authorId)) {
+        byId.set(msg.authorId, {
+          id: msg.authorId,
+          username: msg.authorUsername || msg.authorName,
+          displayName: msg.authorName,
+          avatarUrl: msg.authorAvatarUrl,
+          isBot: msg.isBot,
+        });
+      }
+    }
+    const q = memberSearch.trim().toLowerCase();
+    return Array.from(byId.values())
+      .filter((m) => {
+        if (!q) return true;
+        return (
+          m.displayName.toLowerCase().includes(q) ||
+          m.username.toLowerCase().includes(q) ||
+          m.id.includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (a.isBot !== b.isBot) return a.isBot ? 1 : -1;
+        return a.displayName.localeCompare(b.displayName);
+      });
+  }, [guildMembers, channelMessages, memberSearch]);
+
   const effectivePreviewName =
-    mode === 'character'
-      ? characterDisplayName.trim() || selectedCharacter?.name || 'Character'
-      : customName.trim() || 'Custom Bot';
+    mode === 'all_characters'
+      ? `All Characters (${activeAllCharacters.length})`
+      : mode === 'character'
+        ? characterDisplayName.trim() || selectedCharacter?.name || 'Character'
+        : customName.trim() || 'Custom Bot';
 
   const effectivePreviewAvatar = useMemo(() => {
+    if (mode === 'all_characters') {
+      return sanitizePreviewAvatar(activeAllCharacters[0]?.avatar_url);
+    }
     if (mode === 'character') {
       const override = characterAvatarOverride.trim();
       if (override) return sanitizePreviewAvatar(override);
       return sanitizePreviewAvatar(selectedCharacter?.avatar_url);
     }
     return sanitizePreviewAvatar(customAvatarUrl);
-  }, [mode, characterAvatarOverride, selectedCharacter, customAvatarUrl]);
+  }, [mode, activeAllCharacters, characterAvatarOverride, selectedCharacter, customAvatarUrl]);
 
   const handleMentionAuthor = (msg: ChannelMessageItem) => {
-    const token =
-      !msg.isWebhook && /^\d{15,25}$/.test(msg.authorId)
-        ? `<@${msg.authorId}> `
-        : `@${msg.authorName} `;
+    if (!msg.isWebhook && /^\d{15,25}$/.test(msg.authorId)) {
+      setMentionTarget({
+        id: msg.authorId,
+        username: msg.authorUsername || msg.authorName,
+        displayName: msg.authorName,
+        avatarUrl: msg.authorAvatarUrl,
+        isBot: msg.isBot,
+      });
+      setIdentityExpanded(true);
+      composerRef.current?.focus();
+      return;
+    }
+    const token = `@${msg.authorName} `;
     setContent((prev) => (prev ? `${prev}${prev.endsWith(' ') ? '' : ' '}${token}` : token));
     composerRef.current?.focus();
   };
@@ -418,19 +556,39 @@ export function DiscordSenderView({
     composerRef.current?.focus();
   };
 
+  const togglePickedChannel = (cid: string) => {
+    setPickedChannelIds((prev) =>
+      prev.includes(cid) ? prev.filter((id) => id !== cid) : [...prev, cid]
+    );
+  };
+
+  const toggleExcludedCharacter = (charId: string) => {
+    setExcludedCharacterIds((prev) =>
+      prev.includes(charId) ? prev.filter((id) => id !== charId) : [...prev, charId]
+    );
+  };
+
   const submitMessage = async () => {
     if (sending) return;
     setError(null);
 
-    if (!channelId) {
-      setError('Select a Discord channel first.');
+    if (targetChannelIds.length === 0) {
+      setError(
+        channelScope === 'selected'
+          ? 'Pick at least one channel to send to.'
+          : 'Select a Discord channel first.'
+      );
       return;
     }
-    if (!content.trim()) {
-      setError('Type a message to send.');
+    if (!content.trim() && !mentionTarget) {
+      setError('Type a message or select a user to mention.');
       return;
     }
-    if (content.length > 2000) {
+    const effectiveLen =
+      (mentionTarget && !content.includes(`<@${mentionTarget.id}>`)
+        ? `<@${mentionTarget.id}> `.length
+        : 0) + content.trim().length;
+    if (effectiveLen > 2000) {
       setError('Discord messages cannot exceed 2,000 characters.');
       return;
     }
@@ -439,59 +597,136 @@ export function DiscordSenderView({
       setError('Select a character or switch to Custom Name & Avatar.');
       return;
     }
+    if (mode === 'all_characters' && activeAllCharacters.length === 0) {
+      setError('Select at least one character to speak.');
+      return;
+    }
     if (mode === 'custom' && !customName.trim()) {
       setError('Enter a bot display name.');
+      return;
+    }
+    if (totalPlannedDispatches > 100) {
+      setError(
+        `Batch too large (${totalPlannedDispatches} messages). Pick fewer channels or characters (max 100 per send).`
+      );
       return;
     }
 
     setSending(true);
     try {
-      const payload =
-        mode === 'character' && selectedCharacter
-          ? {
-              guildId: guildId || undefined,
-              channelId,
-              characterId: selectedCharacter.id,
-              username: characterDisplayName.trim() || selectedCharacter.name,
-              avatarUrl: characterAvatarOverride.trim() || undefined,
-              useCharacterAvatar: true,
-              muteReplies,
-              content,
-            }
-          : {
-              guildId: guildId || undefined,
-              channelId,
-              username: customName.trim(),
-              avatarUrl: customAvatarUrl.trim() || undefined,
-              muteReplies,
-              content,
-            };
+      if (!isBroadcastMode) {
+        const payload =
+          mode === 'character' && selectedCharacter
+            ? {
+                guildId: guildId || undefined,
+                channelId: targetChannelIds[0],
+                characterId: selectedCharacter.id,
+                username: characterDisplayName.trim() || selectedCharacter.name,
+                avatarUrl: characterAvatarOverride.trim() || undefined,
+                useCharacterAvatar: true,
+                muteReplies,
+                content,
+              }
+            : {
+                guildId: guildId || undefined,
+                channelId: targetChannelIds[0],
+                username: customName.trim(),
+                avatarUrl: customAvatarUrl.trim() || undefined,
+                muteReplies,
+                content,
+              };
 
-      const res = await apiFetch('/api/discord/send-message', {
+        const res = await apiFetch('/api/discord/send-message', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          messageId?: string;
+          username?: string;
+          error?: string;
+        };
+
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || 'Could not send message to Discord.');
+        }
+
+        setSentNotice(
+          `Posted as ${data.username || effectivePreviewName} in #${selectedChannel?.name || targetChannelIds[0]}`
+        );
+        setContent('');
+
+        void loadLatestMessages(targetChannelIds[0], {
+          preserveHistory: true,
+          scrollBottom: true,
+        });
+        return;
+      }
+
+      const broadcastPayload: Record<string, unknown> = {
+        guildId: guildId || undefined,
+        channelIds: targetChannelIds,
+        allChannels: channelScope === 'all',
+        mentionUserId: mentionTarget?.id || undefined,
+        muteReplies,
+        content,
+      };
+
+      if (mode === 'all_characters') {
+        if (activeAllCharacters.length === serverCharacters.length) {
+          broadcastPayload.allCharacters = true;
+        } else {
+          broadcastPayload.characterIds = activeAllCharacters.map((c) => c.id);
+        }
+      } else if (mode === 'character' && selectedCharacter) {
+        broadcastPayload.characterId = selectedCharacter.id;
+        broadcastPayload.username = characterDisplayName.trim() || selectedCharacter.name;
+        broadcastPayload.avatarUrl = characterAvatarOverride.trim() || undefined;
+        broadcastPayload.useCharacterAvatar = true;
+      } else {
+        broadcastPayload.username = customName.trim();
+        broadcastPayload.avatarUrl = customAvatarUrl.trim() || undefined;
+      }
+
+      const res = await apiFetch('/api/discord/broadcast', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(broadcastPayload),
       });
       const data = (await res.json()) as {
         ok?: boolean;
-        messageId?: string;
-        username?: string;
+        sentCount?: number;
+        totalAttempted?: number;
+        failedCount?: number;
         error?: string;
       };
 
       if (!res.ok || !data.ok) {
-        throw new Error(data.error || 'Could not send message to Discord.');
+        throw new Error(data.error || 'Broadcast failed.');
       }
 
+      const chLabel =
+        channelScope === 'all'
+          ? `all ${targetChannelIds.length} channels`
+          : targetChannelIds.length === 1
+            ? `#${selectedChannel?.name || targetChannelIds[0]}`
+            : `${targetChannelIds.length} channels`;
+      const failNote =
+        data.failedCount && data.failedCount > 0 ? ` (${data.failedCount} failed)` : '';
       setSentNotice(
-        `Posted as ${data.username || effectivePreviewName} in #${selectedChannel?.name || channelId}`
+        `Sent ${data.sentCount ?? totalPlannedDispatches} message${
+          (data.sentCount ?? totalPlannedDispatches) === 1 ? '' : 's'
+        } across ${chLabel}${failNote}`
       );
       setContent('');
 
-      void loadLatestMessages(channelId, {
-        preserveHistory: true,
-        scrollBottom: true,
-      });
+      if (channelId && targetChannelIds.includes(channelId)) {
+        void loadLatestMessages(channelId, {
+          preserveHistory: true,
+          scrollBottom: true,
+        });
+      }
     } catch (err) {
       setError((err as Error).message);
     } finally {
@@ -914,9 +1149,9 @@ export function DiscordSenderView({
         >
           {identityExpanded && (
             <div className="bg-[#2b2d31] border border-[#1e1f22] rounded-lg p-3 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                {/* Identity Mode Switcher */}
-                <div className="inline-flex items-center gap-1 p-1 rounded-md bg-[#1e1f22]">
+              {/* Row 1: Who is speaking + Mute AI Replies switch */}
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-md bg-[#1e1f22]">
                   <button
                     type="button"
                     onClick={() => setMode('character')}
@@ -928,6 +1163,19 @@ export function DiscordSenderView({
                   >
                     <Sparkles className="w-3 h-3" />
                     Saved Character
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('all_characters')}
+                    disabled={serverCharacters.length === 0}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-xs font-medium transition-colors disabled:opacity-40 ${
+                      mode === 'all_characters'
+                        ? 'bg-indigo-600 text-white'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <Users className="w-3 h-3" />
+                    All Characters ({serverCharacters.length})
                   </button>
                   <button
                     type="button"
@@ -952,9 +1200,11 @@ export function DiscordSenderView({
                     <div className="text-[11px] text-slate-400">
                       {muteReplies
                         ? 'Replies won’t trigger AI'
-                        : mode === 'character' && selectedCharacter
-                          ? `Replies trigger ${selectedCharacter.name}`
-                          : 'Replies not blocked by ID'}
+                        : mode === 'all_characters'
+                          ? 'Replies trigger each character'
+                          : mode === 'character' && selectedCharacter
+                            ? `Replies trigger ${selectedCharacter.name}`
+                            : 'Replies not blocked by ID'}
                     </div>
                   </div>
                   <button
@@ -978,6 +1228,243 @@ export function DiscordSenderView({
                 </div>
               </div>
 
+              {/* Row 2: Where to send (This / All / Pick Channels) + @Mention User Picker */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[#1e1f22]/80">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-slate-400 mr-0.5">
+                    Target:
+                  </span>
+                  <div className="inline-flex items-center gap-1 p-0.5 rounded-md bg-[#1e1f22]">
+                    <button
+                      type="button"
+                      onClick={() => setChannelScope('current')}
+                      className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${
+                        channelScope === 'current'
+                          ? 'bg-[#404249] text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      This Channel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChannelScope('all')}
+                      disabled={channels.length === 0}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium transition-colors disabled:opacity-40 ${
+                        channelScope === 'all'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <Layers className="w-3 h-3" />
+                      All Channels ({channels.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setChannelScope('selected');
+                        if (pickedChannelIds.length === 0 && channelId) {
+                          setPickedChannelIds([channelId]);
+                        }
+                      }}
+                      disabled={channels.length === 0}
+                      className={`px-2.5 py-1 rounded text-xs font-medium transition-colors disabled:opacity-40 ${
+                        channelScope === 'selected'
+                          ? 'bg-indigo-600 text-white'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Pick Channels
+                      {channelScope === 'selected' ? ` (${targetChannelIds.length})` : ''}
+                    </button>
+                  </div>
+                </div>
+
+                {/* @Mention Any User Picker */}
+                <div className="relative flex items-center gap-1.5" ref={mentionBoxRef}>
+                  <button
+                    type="button"
+                    onClick={() => setMentionPickerOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition-colors ${
+                      mentionTarget
+                        ? 'bg-indigo-600/20 border-indigo-500/60 text-indigo-200 hover:bg-indigo-600/30'
+                        : 'bg-[#1e1f22] border-[#383a40] text-slate-300 hover:text-white hover:border-slate-500'
+                    }`}
+                  >
+                    <AtSign className="w-3.5 h-3.5" />
+                    {mentionTarget
+                      ? `Mentioning @${mentionTarget.displayName}`
+                      : 'Mention User'}
+                  </button>
+                  {mentionTarget && (
+                    <button
+                      type="button"
+                      onClick={() => setMentionTarget(null)}
+                      aria-label="Clear mentioned user"
+                      title="Clear mentioned user"
+                      className="p-1 rounded-md bg-[#1e1f22] border border-[#383a40] text-slate-400 hover:text-white"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+
+                  {mentionPickerOpen && (
+                    <div className="absolute right-0 bottom-full mb-2 w-72 bg-[#1e1f22] border border-[#383a40] rounded-lg shadow-2xl z-40 overflow-hidden">
+                      <div className="p-2 border-b border-[#2b2d31] flex items-center gap-2">
+                        <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <input
+                          type="text"
+                          value={memberSearch}
+                          onChange={(e) => setMemberSearch(e.target.value)}
+                          placeholder="Search name or paste User ID..."
+                          autoFocus
+                          className="w-full bg-transparent text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void loadGuildMembers(guildId)}
+                          title="Reload members"
+                          className="text-slate-400 hover:text-white"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${membersLoading ? 'animate-spin' : ''}`}
+                          />
+                        </button>
+                      </div>
+
+                      <div className="max-h-52 overflow-y-auto p-1 space-y-0.5">
+                        {/^\d{15,25}$/.test(memberSearch.trim()) &&
+                          !mergedMentionCandidates.some(
+                            (m) => m.id === memberSearch.trim()
+                          ) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const rawId = memberSearch.trim();
+                                setMentionTarget({
+                                  id: rawId,
+                                  username: rawId,
+                                  displayName: rawId,
+                                  avatarUrl: null,
+                                  isBot: false,
+                                });
+                                setMentionPickerOpen(false);
+                                setMemberSearch('');
+                              }}
+                              className="w-full flex items-center gap-2 px-2 py-1.5 rounded text-left text-xs text-indigo-300 hover:bg-[#2b2d31]"
+                            >
+                              <AtSign className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate">
+                                Mention User ID {memberSearch.trim()}
+                              </span>
+                            </button>
+                          )}
+
+                        {mergedMentionCandidates.length === 0 ? (
+                          <div className="px-2.5 py-3 text-[11px] text-slate-400">
+                            {membersLoading
+                              ? 'Loading server members...'
+                              : 'No matching users found. Paste any numeric Discord User ID above to mention them.'}
+                          </div>
+                        ) : (
+                          mergedMentionCandidates.slice(0, 40).map((member) => {
+                            const selected = mentionTarget?.id === member.id;
+                            return (
+                              <button
+                                key={member.id}
+                                type="button"
+                                onClick={() => {
+                                  setMentionTarget(member);
+                                  setMentionPickerOpen(false);
+                                }}
+                                className={`w-full flex items-center gap-2 px-2 py-1.5 rounded text-left text-xs transition-colors ${
+                                  selected
+                                    ? 'bg-indigo-600/25 text-white'
+                                    : 'text-slate-200 hover:bg-[#2b2d31]'
+                                }`}
+                              >
+                                {member.avatarUrl ? (
+                                  <img
+                                    src={member.avatarUrl}
+                                    alt=""
+                                    referrerPolicy="no-referrer"
+                                    className="w-5 h-5 rounded-full object-cover shrink-0"
+                                  />
+                                ) : (
+                                  <CharacterAvatar
+                                    name={member.displayName}
+                                    avatarUrl={null}
+                                    size="sm"
+                                    shape="circle"
+                                  />
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div className="truncate font-medium">
+                                    {member.displayName}
+                                  </div>
+                                  <div className="truncate text-[10px] text-slate-400">
+                                    @{member.username}
+                                  </div>
+                                </div>
+                                {selected && <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />}
+                              </button>
+                            );
+                          })
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Pick Channels Checklist (only when 'Pick Channels' is selected) */}
+              {channelScope === 'selected' && channels.length > 0 && (
+                <div className="p-2 rounded-md bg-[#1e1f22] border border-[#383a40] space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      Select channels ({targetChannelIds.length} of {channels.length})
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPickedChannelIds(channels.map((c) => c.id))}
+                        className="text-indigo-400 hover:text-indigo-300"
+                      >
+                        Select all
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPickedChannelIds([])}
+                        className="text-slate-400 hover:text-slate-200"
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                    {channels.map((ch) => {
+                      const checked = pickedChannelIds.includes(ch.id);
+                      return (
+                        <button
+                          key={ch.id}
+                          type="button"
+                          onClick={() => togglePickedChannel(ch.id)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs border transition-colors ${
+                            checked
+                              ? 'bg-indigo-600/25 border-indigo-500 text-white'
+                              : 'bg-[#2b2d31] border-[#383a40] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          <Hash className="w-3 h-3 shrink-0" />
+                          <span>{ch.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Row 3: Identity Details */}
               {mode === 'character' ? (
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <select
@@ -1019,6 +1506,64 @@ export function DiscordSenderView({
                     className="px-2.5 py-1.5 rounded-md bg-[#1e1f22] border border-[#383a40] text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
                   />
                 </div>
+              ) : mode === 'all_characters' ? (
+                <div className="p-2 rounded-md bg-[#1e1f22] border border-[#383a40] space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      Characters speaking ({activeAllCharacters.length} of{' '}
+                      {serverCharacters.length})
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setExcludedCharacterIds([])}
+                        className="text-indigo-400 hover:text-indigo-300"
+                      >
+                        All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExcludedCharacterIds(serverCharacters.map((c) => c.id))
+                        }
+                        className="text-slate-400 hover:text-slate-200"
+                      >
+                        None
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                    {serverCharacters.map((char) => {
+                      const included = !excludedCharacterIds.includes(char.id);
+                      const thumb = sanitizePreviewAvatar(char.avatar_url);
+                      return (
+                        <button
+                          key={char.id}
+                          type="button"
+                          onClick={() => toggleExcludedCharacter(char.id)}
+                          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded text-xs border transition-colors ${
+                            included
+                              ? 'bg-indigo-600/25 border-indigo-500 text-white'
+                              : 'bg-[#2b2d31] border-[#383a40] text-slate-500 hover:text-slate-300'
+                          }`}
+                        >
+                          {thumb ? (
+                            <img
+                              src={thumb}
+                              alt=""
+                              className="w-4 h-4 rounded-full object-cover shrink-0"
+                            />
+                          ) : (
+                            <span className="w-4 h-4 rounded-full bg-slate-700 text-[9px] flex items-center justify-center shrink-0">
+                              {char.name.slice(0, 1).toUpperCase()}
+                            </span>
+                          )}
+                          <span>{char.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <input
@@ -1040,13 +1585,63 @@ export function DiscordSenderView({
                   />
                 </div>
               )}
+
+              {/* Quiet Broadcast Summary Line */}
+              {(isBroadcastMode || totalPlannedDispatches > 1) && (
+                <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
+                  <span className="text-slate-200 font-medium">
+                    {totalPlannedDispatches} message{totalPlannedDispatches === 1 ? '' : 's'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {targetSenderCount} sender{targetSenderCount === 1 ? '' : 's'} ×{' '}
+                    {targetChannelIds.length} channel{targetChannelIds.length === 1 ? '' : 's'}
+                  </span>
+                  {mentionTarget && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-indigo-300">
+                        Mentions @{mentionTarget.displayName}
+                      </span>
+                    </>
+                  )}
+                  {totalPlannedDispatches > 1 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>Click Send or press Ctrl+Enter</span>
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
           {/* Discord Chat Input Bar */}
           <div className="flex items-end gap-2.5 bg-[#383a40] rounded-lg px-3 py-2 border border-transparent focus-within:border-indigo-500/70">
             <div className="shrink-0 mb-0.5">
-              {effectivePreviewAvatar ? (
+              {mode === 'all_characters' && activeAllCharacters.length > 1 ? (
+                <div className="flex -space-x-2">
+                  {activeAllCharacters.slice(0, 3).map((char) => {
+                    const thumb = sanitizePreviewAvatar(char.avatar_url);
+                    return thumb ? (
+                      <img
+                        key={char.id}
+                        src={thumb}
+                        alt={char.name}
+                        referrerPolicy="no-referrer"
+                        className="w-6 h-6 rounded-full object-cover ring-2 ring-[#383a40] bg-[#2b2d31]"
+                      />
+                    ) : (
+                      <div
+                        key={char.id}
+                        className="w-6 h-6 rounded-full ring-2 ring-[#383a40] bg-indigo-600 text-[10px] font-semibold text-white flex items-center justify-center"
+                      >
+                        {char.name.slice(0, 1).toUpperCase()}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : effectivePreviewAvatar ? (
                 <img
                   src={effectivePreviewAvatar}
                   alt={effectivePreviewName}
@@ -1070,12 +1665,25 @@ export function DiscordSenderView({
               value={content}
               onChange={(e) => setContent(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                const isMulti = totalPlannedDispatches > 1;
+                if (
+                  e.key === 'Enter' &&
+                  !e.shiftKey &&
+                  (!isMulti || e.ctrlKey || e.metaKey)
+                ) {
                   e.preventDefault();
                   void submitMessage();
                 }
               }}
-              placeholder={`Message #${selectedChannel?.name || 'channel'} as ${effectivePreviewName}`}
+              placeholder={
+                mentionTarget
+                  ? `Message for @${mentionTarget.displayName} (or leave blank to ping)...`
+                  : channelScope === 'all'
+                    ? `Broadcast to all ${channels.length} channels as ${effectivePreviewName}`
+                    : channelScope === 'selected'
+                      ? `Send to ${targetChannelIds.length} channels as ${effectivePreviewName}`
+                      : `Message #${selectedChannel?.name || 'channel'} as ${effectivePreviewName}`
+              }
               className="flex-1 bg-transparent text-sm text-[#dbdee1] placeholder:text-[#949ba4] focus:outline-none resize-none max-h-36 py-1"
             />
 
@@ -1089,11 +1697,20 @@ export function DiscordSenderView({
               </span>
               <button
                 type="submit"
-                disabled={sending || !channelId || !content.trim()}
+                disabled={
+                  sending ||
+                  targetChannelIds.length === 0 ||
+                  (!content.trim() && !mentionTarget) ||
+                  (mode === 'all_characters' && activeAllCharacters.length === 0)
+                }
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-xs font-medium text-white transition-colors"
               >
                 <Send className="w-3.5 h-3.5" />
-                {sending ? 'Sending' : 'Send'}
+                {sending
+                  ? 'Sending'
+                  : totalPlannedDispatches > 1
+                    ? `Send (×${totalPlannedDispatches})`
+                    : 'Send'}
               </button>
             </div>
           </div>
