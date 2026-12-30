@@ -103,15 +103,15 @@ export default function App() {
           setEditingCharacter(matched);
           setWizardOpen(true);
         }
-      } else if (list.length > 0 && !selectedCharacterId) {
-        setSelectedCharacterId(list[0].id);
+      } else if (list.length > 0) {
+        setSelectedCharacterId((prev) => prev || list[0].id);
       }
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setLoading(false);
     }
-  }, [selectedCharacterId]);
+  }, []);
 
   const loadSettings = useCallback(async () => {
     try {

@@ -2248,6 +2248,64 @@ test('GET /api/discord/channels/:channelId/messages fetches 100 latest messages 
   }
 });
 
+test('37. Low-egress routing: listCharacterRefs and getCharacterAvatarRecord omit heavy fields, and plain chatter fast-paths cleanly', async () => {
+  const {
+    createCharacter,
+    deleteCharacter,
+    getCharacterAvatarRecord,
+    listCharacterRefs,
+  } = await import('./db');
+  const { handleDiscordMessageEvent } = await import('./discordMessageHandler');
+
+  const heavy = await createCharacter({
+    name: 'EgressCheckPersona',
+    avatar_url: 'data:image/png;base64,AAAA',
+    personality_traits: ['sharp'],
+    gender: 'Other',
+    appearance: 'Silver coat',
+    backstory: 'B'.repeat(2000),
+    answer_length: 'short',
+    nsfw_enabled: false,
+    example_dialogue: 'D'.repeat(1000),
+    guild_id: '140000000000000099',
+  });
+
+  try {
+    const refs = await listCharacterRefs('140000000000000099');
+    const foundRef = refs.find((r) => r.id === heavy.id);
+    assert.ok(foundRef);
+    assert.deepEqual(Object.keys(foundRef).sort(), [
+      'created_at',
+      'discord_role_id',
+      'guild_id',
+      'id',
+      'name',
+      'updated_at',
+    ]);
+    assert.equal('avatar_url' in foundRef, false);
+    assert.equal('backstory' in foundRef, false);
+
+    const avatarRec = await getCharacterAvatarRecord(heavy.id);
+    assert.ok(avatarRec);
+    assert.deepEqual(Object.keys(avatarRec).sort(), ['avatar_url', 'id', 'updated_at']);
+    assert.equal(avatarRec.avatar_url, 'data:image/png;base64,AAAA');
+    assert.equal('backstory' in avatarRec, false);
+
+    // Plain chatter without mention/reply must return immediately without matching
+    const chatter = await handleDiscordMessageEvent({
+      id: 'egress-plain-chatter-1',
+      channel_id: '1507434278290587809',
+      guild_id: '140000000000000099',
+      content: 'just chatting normally with friends lol',
+      author: { id: 'human-egress-1', username: 'husSON', bot: false },
+    });
+    assert.equal(chatter.handled, false);
+    assert.equal(chatter.reason, 'no_mention_or_reply_match');
+  } finally {
+    await deleteCharacter(heavy.id);
+  }
+});
+
 
 
 

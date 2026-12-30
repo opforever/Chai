@@ -11,6 +11,7 @@ import type {
   Character,
   CharacterCreateInput,
   CharacterDraft,
+  CharacterRef,
   DebateCheckpoint,
   DebateSessionState,
   FactCategory,
@@ -304,6 +305,72 @@ export async function checkDatabaseHealth(): Promise<{
 // Characters CRUD
 // ---------------------------------------------------------------------------
 
+const CHARACTER_REFS_CACHE_TTL_MS = 60_000;
+const characterRefsCache = new Map<string, { refs: CharacterRef[]; fetchedAt: number }>();
+
+export function invalidateCharacterRefsCache(): void {
+  characterRefsCache.clear();
+}
+
+export async function listCharacterRefs(guildId?: string | null): Promise<CharacterRef[]> {
+  const cacheKey = guildId || '__all__';
+  if (getStorageMode() === 'supabase') {
+    const now = Date.now();
+    const cached = characterRefsCache.get(cacheKey);
+    if (cached && now - cached.fetchedAt < CHARACTER_REFS_CACHE_TTL_MS) {
+      return cached.refs;
+    }
+    let query = getSupabase()
+      .from('characters')
+      .select('id, guild_id, name, discord_role_id, created_at, updated_at')
+      .order('created_at', { ascending: false });
+    if (guildId) {
+      query = query.or(`guild_id.eq.${guildId},guild_id.is.null`);
+    }
+    const { data, error } = await query;
+    if (error) throw new Error(error.message);
+    const refs = (data ?? []) as CharacterRef[];
+    characterRefsCache.set(cacheKey, { refs, fetchedAt: now });
+    return refs;
+  }
+
+  const store = readLocalStore();
+  return [...store.characters]
+    .filter((c) => !guildId || c.guild_id === guildId || c.guild_id === null)
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+    .map((c) => ({
+      id: c.id,
+      guild_id: c.guild_id,
+      name: c.name,
+      discord_role_id: c.discord_role_id,
+      created_at: c.created_at,
+      updated_at: c.updated_at,
+    }));
+}
+
+export async function getCharacterAvatarRecord(
+  id: string
+): Promise<Pick<Character, 'id' | 'avatar_url' | 'updated_at'> | null> {
+  if (getStorageMode() === 'supabase') {
+    const { data, error } = await getSupabase()
+      .from('characters')
+      .select('id, avatar_url, updated_at')
+      .eq('id', id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    return (data as Pick<Character, 'id' | 'avatar_url' | 'updated_at'> | null) ?? null;
+  }
+
+  const store = readLocalStore();
+  const found = store.characters.find((c) => c.id === id);
+  if (!found) return null;
+  return {
+    id: found.id,
+    avatar_url: found.avatar_url,
+    updated_at: found.updated_at,
+  };
+}
+
 export async function listCharacters(guildId?: string | null): Promise<Character[]> {
   if (getStorageMode() === 'supabase') {
     let query = getSupabase()
@@ -344,12 +411,14 @@ export async function findCharacterByName(
   guildId?: string | null
 ): Promise<Character | null> {
   const target = name.trim().toLowerCase();
-  const list = await listCharacters(guildId);
-  return (
-    list.find((c) => c.name.trim().toLowerCase() === target) ??
-    list.find((c) => c.name.trim().toLowerCase().includes(target)) ??
-    null
-  );
+  if (!target) return null;
+  const refs = await listCharacterRefs(guildId);
+  const matched =
+    refs.find((c) => c.name.trim().toLowerCase() === target) ??
+    refs.find((c) => c.name.trim().toLowerCase().includes(target)) ??
+    null;
+  if (!matched) return null;
+  return getCharacter(matched.id);
 }
 
 export async function createCharacter(
@@ -385,12 +454,14 @@ export async function createCharacter(
       .select('*')
       .single();
     if (error) throw new Error(error.message);
+    invalidateCharacterRefsCache();
     return data as Character;
   }
 
   const store = readLocalStore();
   store.characters.unshift(record);
   writeLocalStore(store);
+  invalidateCharacterRefsCache();
   return record;
 }
 
@@ -432,6 +503,7 @@ export async function updateCharacter(
       .select('*')
       .single();
     if (error) throw new Error(error.message);
+    invalidateCharacterRefsCache();
     return data as Character;
   }
 
@@ -441,6 +513,7 @@ export async function updateCharacter(
     store.characters[idx] = updated;
     writeLocalStore(store);
   }
+  invalidateCharacterRefsCache();
   return updated;
 }
 
@@ -448,6 +521,7 @@ export async function deleteCharacter(id: string): Promise<boolean> {
   if (getStorageMode() === 'supabase') {
     const { error } = await getSupabase().from('characters').delete().eq('id', id);
     if (error) throw new Error(error.message);
+    invalidateCharacterRefsCache();
     return true;
   }
 
@@ -459,6 +533,7 @@ export async function deleteCharacter(id: string): Promise<boolean> {
   store.memoryFacts = store.memoryFacts.filter((f) => f.character_id !== id);
   store.webhookMessages = store.webhookMessages.filter((w) => w.character_id !== id);
   writeLocalStore(store);
+  invalidateCharacterRefsCache();
   return store.characters.length < before;
 }
 
@@ -466,7 +541,7 @@ export async function seedStarterCharacters(): Promise<{
   inserted: Character[];
   total: number;
 }> {
-  const existing = await listCharacters();
+  const existing = await listCharacterRefs();
   const existingNames = new Set(existing.map((c) => c.name.trim().toLowerCase()));
   const missing = DEFAULT_SEED_CHARACTERS.filter(
     (s) => !existingNames.has(s.name.trim().toLowerCase())
@@ -482,6 +557,7 @@ export async function seedStarterCharacters(): Promise<{
       .upsert(missing, { onConflict: 'id' })
       .select('*');
     if (error) throw new Error(error.message);
+    invalidateCharacterRefsCache();
     const inserted = (data ?? []) as Character[];
     return { inserted, total: existing.length + inserted.length };
   }
@@ -489,10 +565,13 @@ export async function seedStarterCharacters(): Promise<{
   const store = readLocalStore();
   store.characters.push(...missing);
   writeLocalStore(store);
+  invalidateCharacterRefsCache();
   return { inserted: missing, total: store.characters.length };
 }
 
-export function getSeedAvatarPathForCharacter(char: Character): string | null {
+export function getSeedAvatarPathForCharacter(
+  char: Pick<Character, 'id' | 'avatar_url'>
+): string | null {
   const candidate = char.avatar_url || DEFAULT_SEED_CHARACTERS.find((s) => s.id === char.id)?.avatar_url || null;
   if (!candidate || !candidate.startsWith('/src/assets/images/')) return null;
   const filename = path.basename(candidate);

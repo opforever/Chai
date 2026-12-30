@@ -170,8 +170,10 @@ export function enforceWordLimit(
   return `${sliced.replace(/[,;:\-]+$/, '').trim()}...`;
 }
 
-export interface MentionMatchResult {
-  character: Character;
+export interface MentionMatchResult<
+  T extends Pick<Character, 'id' | 'name' | 'discord_role_id'> = Character
+> {
+  character: T;
   cleanedContent: string;
   matchType: 'reply' | 'role_mention' | 'name_mention' | 'bot_mention';
 }
@@ -183,13 +185,15 @@ export interface MentionMatchResult {
  * 3) @CharacterName mention or name prefix in text
  * 4) Mentioning the bot itself (<@botId>) when an active channel character is bound
  */
-export function resolveCharacterFromMessage(params: {
+export function resolveCharacterFromMessage<
+  T extends Pick<Character, 'id' | 'name' | 'discord_role_id'> = Character
+>(params: {
   content: string;
-  characters: Character[];
+  characters: T[];
   repliedCharacterId?: string | null;
   activeChannelCharacterId?: string | null;
   botUserId?: string | null;
-}): MentionMatchResult | null {
+}): MentionMatchResult<T> | null {
   const {
     content,
     characters,
@@ -264,7 +268,7 @@ function escapeRegExp(str: string): string {
 
 function stripMentions(
   content: string,
-  char: Character,
+  char: Pick<Character, 'name' | 'discord_role_id'>,
   botUserId?: string | null
 ): string {
   let result = content;

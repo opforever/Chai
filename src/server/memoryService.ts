@@ -5,7 +5,7 @@ import {
   trimWorkingWindow,
 } from '../core/memoryEngine.js';
 import { memoryConfigFromSettings } from '../core/settings.js';
-import type { MemorySnapshot } from '../core/types.js';
+import type { Character, MemorySnapshot } from '../core/types.js';
 import {
   addMemoryFacts,
   appendActivityLog,
@@ -148,6 +148,7 @@ export async function chatWithCharacter(params: {
     model: string;
     latencyMs: number;
     usage: ChatTurnResult['usage'];
+    character: Character;
   }) => Promise<void> | void;
 }): Promise<ChatTurnResult> {
   const [character, settings] = await Promise.all([
@@ -200,6 +201,7 @@ export async function chatWithCharacter(params: {
       model: completion.model,
       latencyMs: completion.latencyMs,
       usage: completion.usage,
+      character,
     });
   }
 

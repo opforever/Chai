@@ -34,6 +34,15 @@ export interface Character {
   updated_at: string;
 }
 
+export interface CharacterRef {
+  id: string;
+  guild_id: string | null;
+  name: string;
+  discord_role_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface CharacterCreateInput {
   creator_user_id?: string;
   creator_username?: string;

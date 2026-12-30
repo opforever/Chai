@@ -68,6 +68,18 @@ export function buildGatewayRelayPayload(
       ? { id: data.message_reference.message_id }
       : null);
 
+  // Skip plain chatter that cannot trigger any character mention, role ping, bot ping, or reply.
+  const hasReply = Boolean(referencedMessage?.id);
+  const refIsConfirmedHuman = Boolean(
+    data.referenced_message?.author &&
+      !data.referenced_message.author.bot &&
+      !data.referenced_message.webhook_id
+  );
+  const hasMentionSyntax = data.content.includes('@');
+  if (!hasMentionSyntax && (!hasReply || refIsConfirmedHuman)) {
+    return null;
+  }
+
   return {
     id: data.id ?? '',
     channel_id: data.channel_id,

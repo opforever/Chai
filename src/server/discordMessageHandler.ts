@@ -6,7 +6,7 @@ import {
   getWebhookMessageCharacter,
   hasProcessedDiscordMessage,
   isMessageRepliesMuted,
-  listCharacters,
+  listCharacterRefs,
 } from './db.js';
 import {
   sendChannelReplyMessage,
@@ -71,12 +71,34 @@ export async function handleDiscordMessageEvent(
   if (!event.content || event.author.bot || event.webhook_id) {
     return { handled: false, reason: 'ignored_bot_or_empty' };
   }
-  if (event.id && (isDuplicateEvent(event.id) || (await hasProcessedDiscordMessage(event.id)))) {
+  if (event.id && isDuplicateEvent(event.id)) {
     return { handled: false, reason: 'duplicate_event' };
   }
 
+  const botId = event.bot_user_id ?? process.env.DISCORD_APPLICATION_ID ?? null;
+  const hasReplyRef = Boolean(event.referenced_message?.id);
+  const hasRoleMention = /<@&\d{15,25}>/.test(event.content);
+  const hasBotMention =
+    Boolean(botId) &&
+    (event.content.includes(`<@${botId}>`) || event.content.includes(`<@!${botId}>`));
+  const hasAtSymbol = event.content.includes('@');
+
+  // Zero-DB fast path: ignore plain Discord chatter that cannot mention or reply to any character.
+  if (!hasReplyRef && !hasRoleMention && !hasBotMention && !hasAtSymbol) {
+    return { handled: false, reason: 'no_mention_or_reply_match' };
+  }
+
+  // If a human replies to another confirmed human with no mentions, skip all DB lookups cleanly.
+  const ref = event.referenced_message;
+  const refIsConfirmedHuman = Boolean(
+    ref?.author && !ref.author.bot && !ref.webhook_id
+  );
+  if (hasReplyRef && refIsConfirmedHuman && !hasRoleMention && !hasBotMention && !hasAtSymbol) {
+    return { handled: false, reason: 'no_mention_or_reply_match' };
+  }
+
   const startedAt = Date.now();
-  const characters = await listCharacters(event.guild_id ?? null);
+  const characters = await listCharacterRefs(event.guild_id ?? null);
   if (characters.length === 0) {
     await appendActivityLog({
       level: 'warn',
@@ -90,59 +112,83 @@ export async function handleDiscordMessageEvent(
 
   let repliedCharacterId: string | null = null;
   let repliedToMutedManualMessage = false;
-  if (event.referenced_message?.id) {
-    repliedToMutedManualMessage = await isMessageRepliesMuted(event.referenced_message.id);
+  if (ref?.id && !refIsConfirmedHuman) {
+    repliedToMutedManualMessage = await isMessageRepliesMuted(ref.id);
     if (!repliedToMutedManualMessage) {
-      repliedCharacterId = await getWebhookMessageCharacter(event.referenced_message.id);
+      repliedCharacterId = await getWebhookMessageCharacter(ref.id);
       // Fallback: match by webhook author display name if message predates DB record
-      if (!repliedCharacterId && event.referenced_message.author?.username) {
-        const refName = event.referenced_message.author.username.trim().toLowerCase();
+      if (!repliedCharacterId && ref.author?.username) {
+        const refName = ref.author.username.trim().toLowerCase();
         const byName = characters.find((c) => c.name.trim().toLowerCase() === refName);
         if (byName) repliedCharacterId = byName.id;
       }
     }
   }
 
-  const [channelHook, settings] = await Promise.all([
-    getChannelWebhook(event.channel_id),
-    getAppSettings(),
-  ]);
-
-  const rawMatch = resolveCharacterFromMessage({
+  // Cheap pre-match before fetching settings / webhook config from Supabase
+  const preliminaryMatch = resolveCharacterFromMessage({
     content: event.content,
     characters,
     repliedCharacterId,
-    activeChannelCharacterId: channelHook?.active_character_id ?? null,
-    botUserId: event.bot_user_id ?? process.env.DISCORD_APPLICATION_ID ?? null,
+    activeChannelCharacterId: null,
+    botUserId: botId,
   });
 
-  const match =
-    rawMatch &&
-    rawMatch.matchType === 'name_mention' &&
-    !settings.allowPlainMentionInDiscord
-      ? null
-      : rawMatch;
-
-  if (!match) {
-    const botId = event.bot_user_id ?? process.env.DISCORD_APPLICATION_ID ?? null;
-    const mentionedBot =
-      Boolean(botId) &&
-      (event.content.includes(`<@${botId}>`) || event.content.includes(`<@!${botId}>`));
-    const repliedToBotOrWebhook = Boolean(
-      event.referenced_message?.webhook_id || event.referenced_message?.author?.bot
-    );
+  if (!preliminaryMatch) {
+    const repliedToBotOrWebhook = Boolean(ref?.webhook_id || ref?.author?.bot);
     const typedPlainAtMention = /(^|\s)@[a-z0-9_]/i.test(event.content);
-    const looksIntended = mentionedBot || repliedToBotOrWebhook || typedPlainAtMention;
+    const looksIntended = hasBotMention || repliedToBotOrWebhook || typedPlainAtMention;
 
     if (looksIntended && !repliedToMutedManualMessage) {
       await appendActivityLog({
         level: 'warn',
         source: 'gateway',
         title: 'Mention or reply matched no character',
-        detail: `Text: "${event.content.slice(0, 120)}" · Active char: ${channelHook?.active_character_id ?? 'none'} · Available: ${characters.map((c) => c.name).slice(0, 8).join(', ')}`,
+        detail: `Text: "${event.content.slice(0, 120)}" · Active char: none · Available: ${characters.map((c) => c.name).slice(0, 8).join(', ')}`,
         channel_id: event.channel_id,
       });
     }
+    return {
+      handled: false,
+      reason: repliedToMutedManualMessage
+        ? 'reply_to_muted_manual_message'
+        : 'no_mention_or_reply_match',
+    };
+  }
+
+  if (event.id && (await hasProcessedDiscordMessage(event.id))) {
+    return { handled: false, reason: 'duplicate_event' };
+  }
+
+  const [channelHook, settings] = await Promise.all([
+    preliminaryMatch.matchType === 'bot_mention'
+      ? getChannelWebhook(event.channel_id)
+      : Promise.resolve(null),
+    preliminaryMatch.matchType === 'name_mention'
+      ? getAppSettings()
+      : Promise.resolve(null),
+  ]);
+
+  const rawMatch =
+    preliminaryMatch.matchType === 'bot_mention' && channelHook?.active_character_id
+      ? resolveCharacterFromMessage({
+          content: event.content,
+          characters,
+          repliedCharacterId,
+          activeChannelCharacterId: channelHook.active_character_id,
+          botUserId: botId,
+        })
+      : preliminaryMatch;
+
+  const match =
+    rawMatch &&
+    rawMatch.matchType === 'name_mention' &&
+    settings &&
+    !settings.allowPlainMentionInDiscord
+      ? null
+      : rawMatch;
+
+  if (!match) {
     return {
       handled: false,
       reason: repliedToMutedManualMessage
@@ -190,16 +236,16 @@ export async function handleDiscordMessageEvent(
       replyToId: event.referenced_message?.id ?? null,
       skipSnapshot: true,
       scheduleBackground: options?.scheduleBackground,
-      onReplyReady: async ({ reply }) => {
+      onReplyReady: async ({ reply, character }) => {
         if (!botToken) return;
 
         const sent = await sendCharacterWebhookMessage({
           channelId: event.channel_id,
           guildId: event.guild_id ?? null,
-          characterId: match.character.id,
-          username: match.character.name,
-          avatarUrl: match.character.avatar_url,
-          avatarVersion: match.character.updated_at,
+          characterId: character.id,
+          username: character.name,
+          avatarUrl: character.avatar_url,
+          avatarVersion: character.updated_at,
           content: reply,
           botToken,
         });

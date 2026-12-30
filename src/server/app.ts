@@ -20,6 +20,7 @@ import {
   finishDebateSession,
   getAppSettings,
   getCharacter,
+  getCharacterAvatarRecord,
   getSeedAvatarPathForCharacter,
   getStorageMode,
   isDebateHalted,
@@ -302,7 +303,7 @@ export function createApiApp() {
   // Public character portrait proxy (for Discord webhooks when avatar is base64 or bundled asset)
   app.get('/api/characters/:id/avatar', async (req: Request, res: Response) => {
     try {
-      const char = await getCharacter(String(req.params.id));
+      const char = await getCharacterAvatarRecord(String(req.params.id));
       if (!char) {
         res.status(404).end();
         return;
